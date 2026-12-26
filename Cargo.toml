@@ -1,0 +1,37 @@
+[package]
+name = "yajarvis-gemini-stream"
+version = "1.2.1"
+edition = "2024"
+description = "Streaming text STT-LLM-TTS Gemini Realtime plugin for YaJarvis (pure Rust, low cost, echo-guarded)"
+license = "MIT"
+
+[lib]
+name = "gemini_rt_common"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gemini-stream"
+path = "src/main.rs"
+
+[dependencies]
+jarvis-plugin-sdk = { path = "crates/jarvis-plugin-sdk", features = ["process"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util", "io-std", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-manual-roots-no-provider", "socks", "charset", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+rustls-rustcrypto = "0.0.2-alpha"
+webpki-roots = "0.26"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+base64 = "0.22"
+bytes = "1"
+futures-util = "0.3"
+url = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

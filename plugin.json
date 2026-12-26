@@ -1,0 +1,96 @@
+{
+  "id": "gemini-stream",
+  "name": "Gemini Поток (STT-LLM-TTS)",
+  "version": "1.2.1",
+  "description": "Потоковый текстовый каскад STT → LLM → TTS внутри Realtime-плагина: строгий командный стиль, защита от эха (слышит только триггерные фразы во время речи), почти как Live по скорости и сильно дешевле по API.",
+  "author": "MaxTheBest66",
+  "homepage": "https://github.com/MaxTheBest66/yajarvis-gemini-stream",
+  "kind": "rust",
+  "main": "gemini-stream",
+  "arch": "arm64",
+  "api": 2,
+  "category": "assistant",
+  "icon": "zap",
+  "provides": ["realtime"],
+  "min_core": "0.11.2",
+  "settings": [
+    {
+      "key": "api_key",
+      "label": "Gemini API ключ",
+      "type": "password",
+      "hint": "Ключ Google AI Studio (Paid Tier)."
+    },
+    {
+      "key": "stt_model",
+      "label": "Модель распознавания (STT)",
+      "type": "select",
+      "default": "gemini-transcribe-1",
+      "options": [
+        "gemini-transcribe-1",
+        "gemini-3.5-transcribe",
+        "gemini-transcribe-live-1",
+        "gemini-3.5-transcribe-live"
+      ],
+      "hint": "gemini-transcribe-1 / 3.5-transcribe — точный пакетный WAV (~600мс); *-live — потоковый WebSocket (~150мс)."
+    },
+    {
+      "key": "llm_model",
+      "label": "Модель LLM",
+      "type": "select",
+      "default": "gemini-3.5-flash-lite",
+      "options": [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-helium",
+        "gemini-3.5-flash"
+      ],
+      "hint": "gemini-3.5-flash-lite — самая быстрая (~0.5с) и дешёвая."
+    },
+    {
+      "key": "tts_model",
+      "label": "Модель TTS",
+      "type": "select",
+      "default": "gemini-3.8-flash-lite-tts",
+      "options": [
+        "gemini-3.8-flash-lite-tts",
+        "gemini-3.8-flash-tts"
+      ],
+      "hint": "Потоковый синтез 24 кГц PCM без задержки на буферизацию."
+    },
+    {
+      "key": "voice",
+      "label": "Голос TTS",
+      "type": "text",
+      "default": "Orus",
+      "hint": "Orus, Fola, Puck, Kore, Charon, Sulafat и др."
+    },
+    {
+      "key": "echo_guard",
+      "label": "Защита от самоперебивания (эхо)",
+      "type": "select",
+      "default": "mute_while_speaking",
+      "options": ["mute_while_speaking", "low_sensitivity", "off"],
+      "hint": "mute_while_speaking — не слушает собственный голос колонки (+550мс хвост); локальные триггерные фразы («Стоп» и др.) продолжают работать."
+    },
+    {
+      "key": "silence_ms",
+      "label": "Пауза конца фразы (мс)",
+      "type": "number",
+      "default": 1500,
+      "hint": "Сколько миллисекунд тишины ждать после речи (450–2500)."
+    },
+    {
+      "key": "close_after_music",
+      "label": "Завершать диалог после запуска музыки",
+      "type": "bool",
+      "default": true,
+      "hint": "Сразу закрывать сессию после фразы подтверждения, чтобы колонка не слушала играющую музыку."
+    },
+    {
+      "key": "proxy_url",
+      "label": "Прокси (SOCKS5 / HTTP)",
+      "type": "password",
+      "hint": "socks5://user:pass@host:port или http://host:port (пусто — напрямую)."
+    }
+  ]
+}
