@@ -11,7 +11,7 @@ use jarvis_plugin_sdk::{
 };
 use reqwest::Client;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -36,6 +36,49 @@ const BURST_MAX_WALL_MS: u64 = 550;
 const BURST_DETECT_MAX_WALL_MS: u128 = 900;
 const MAX_OPEN_MS_FOR_PREROLL_TRIM: u128 = 2_200;
 const VAD_FRAME_BYTES: usize = 640; // 20ms @ 16kHz s16le
+
+const SCRIBE_MAX_KEYTERMS: usize = 100;
+const SCRIBE_MAX_KEYTERM_CHARS: usize = 50;
+const SCRIBE_MAX_KEYTERMS_TOTAL_CHARS: usize = 1000;
+
+fn parse_stt_keyterms(raw: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut seen = HashSet::new();
+    let mut total_chars = 0usize;
+
+    'outer: for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        for seg in trimmed.split([',', ';']) {
+            if terms.len() >= SCRIBE_MAX_KEYTERMS {
+                break 'outer;
+            }
+            let normalized = seg.split_whitespace().collect::<Vec<_>>().join(" ");
+            if normalized.is_empty() {
+                continue;
+            }
+            let clipped: String = normalized
+                .chars()
+                .take(SCRIBE_MAX_KEYTERM_CHARS)
+                .collect::<String>()
+                .trim_end()
+                .to_string();
+            if clipped.is_empty() || !seen.insert(clipped.clone()) {
+                continue;
+            }
+            let term_chars = clipped.chars().count();
+            if total_chars + term_chars > SCRIBE_MAX_KEYTERMS_TOTAL_CHARS {
+                continue;
+            }
+            total_chars += term_chars;
+            terms.push(clipped);
+        }
+    }
+
+    terms
+}
 
 struct InitialPrerollFilter {
     done: bool,
@@ -135,6 +178,7 @@ struct StreamConfig {
     elevenlabs_api_key: String,
     stt_model: String,
     language: String,
+    stt_keyterms: Vec<String>,
     llm_model: String,
     tts_model: String,
     voice: String,
@@ -160,6 +204,7 @@ impl StreamConfig {
             elevenlabs_api_key: setting_str_raw(m, "elevenlabs_api_key"),
             stt_model: setting_str(m, "stt_model", "gemini-transcribe-1"),
             language: setting_str(m, "language", "ru-en"),
+            stt_keyterms: parse_stt_keyterms(&setting_str_raw(m, "stt_keyterms")),
             llm_model: setting_str(m, "llm_model", "gemini-3.5-flash-lite"),
             tts_model: setting_str(m, "tts_model", "gemini-3.8-flash-lite-tts"),
             voice: setting_str(m, "voice", "Orus"),
@@ -295,9 +340,10 @@ impl StreamPlugin {
         };
         let open_elapsed_ms = t0.elapsed().as_millis();
         eprintln!(
-            "[gemini-stream] session {id} ready in {open_elapsed_ms}ms (stt={}, lang={}, llm={}, tts={}, voice={voice}, silence={}ms, net={proxy_mode})",
+            "[gemini-stream] session {id} ready in {open_elapsed_ms}ms (stt={}, lang={}, keyterms={}, llm={}, tts={}, voice={voice}, silence={}ms, net={proxy_mode})",
             cfg.stt_model,
             cfg.language,
+            cfg.stt_keyterms.len(),
             cfg.llm_model,
             cfg.tts_model,
             cfg.silence_ms
@@ -572,27 +618,40 @@ enum LiveStt {
     Scribe(WsStream),
 }
 
-fn build_scribe_ws_url(model: &str, language: &str) -> String {
-    let mut url = format!(
-        "wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id={model}&audio_format=pcm_16000&commit_strategy=manual"
-    );
-    if let Some(code) = scribe_language_code(language) {
-        url.push_str("&language_code=");
-        url.push_str(code);
+fn build_scribe_ws_url(model: &str, language: &str, keyterms: &[String]) -> String {
+    let mut url = url::Url::parse("wss://api.elevenlabs.io/v1/speech-to-text/realtime")
+        .expect("valid Scribe WS base URL");
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("model_id", model);
+        qp.append_pair("audio_format", "pcm_16000");
+        qp.append_pair("commit_strategy", "manual");
+        if let Some(code) = scribe_language_code(language) {
+            qp.append_pair("language_code", code);
+        }
+        if model == "scribe_v3_live"
+            && matches!(
+                language.trim().to_ascii_lowercase().as_str(),
+                "ru-en" | "uk-en" | "auto"
+            )
+        {
+            qp.append_pair("multilang_mode", "true");
+        }
+        for term in keyterms {
+            qp.append_pair("keyterms", term);
+        }
     }
-    if model == "scribe_v3_live" && matches!(language.trim().to_ascii_lowercase().as_str(), "ru-en" | "uk-en" | "auto") {
-        url.push_str("&multilang_mode=true");
-    }
-    url
+    url.into()
 }
 
-async fn connect_scribe_ws(
+async fn connect_scribe_ws_once(
     api_key: &str,
     model: &str,
     language: &str,
+    keyterms: &[String],
     proxy_url: &str,
 ) -> Result<WsStream, String> {
-    let url = build_scribe_ws_url(model, language);
+    let url = build_scribe_ws_url(model, language, keyterms);
     let mut ws = connect_ws(&url, &[("xi-api-key", api_key)], proxy_url).await?;
     let wait = async {
         while let Some(item) = ws.next().await {
@@ -649,9 +708,52 @@ async fn connect_scribe_ws(
     Ok(ws)
 }
 
+async fn connect_scribe_ws(
+    api_key: &str,
+    model: &str,
+    language: &str,
+    keyterms: &[String],
+    proxy_url: &str,
+) -> Result<WsStream, String> {
+    match connect_scribe_ws_once(api_key, model, language, keyterms, proxy_url).await {
+        Ok(ws) => Ok(ws),
+        Err(err)
+            if !keyterms.is_empty()
+                && !err.contains("auth_error")
+                && !err.contains("quota_exceeded")
+                && !err.contains("rate_limited")
+                && !err.contains("Таймаут")
+                && !err.contains("TCP connect")
+                && !err.contains("Прокси") =>
+        {
+            eprintln!(
+                "[gemini-stream] Scribe ({model}) rejected keyterms in URL ({}), retrying with update_keyterms",
+                clip_text(&err, 160)
+            );
+            let mut ws = connect_scribe_ws_once(api_key, model, language, &[], proxy_url).await?;
+            let msg = json!({
+                "message_type": "update_keyterms",
+                "keyterms": keyterms
+            });
+            if let Err(e) = ws.send(Message::Text(msg.to_string().into())).await {
+                eprintln!("[gemini-stream] Scribe update_keyterms send failed: {e}");
+            }
+            Ok(ws)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 async fn connect_live_stt(cfg: &StreamConfig, proxy_url: &str) -> Result<LiveStt, String> {
     if cfg.is_scribe_stt() {
-        let ws = connect_scribe_ws(&cfg.elevenlabs_api_key, &cfg.stt_model, &cfg.language, proxy_url).await?;
+        let ws = connect_scribe_ws(
+            &cfg.elevenlabs_api_key,
+            &cfg.stt_model,
+            &cfg.language,
+            &cfg.stt_keyterms,
+            proxy_url,
+        )
+        .await?;
         Ok(LiveStt::Scribe(ws))
     } else {
         let ws = connect_stt_ws(&cfg.api_key, &cfg.stt_model, &cfg.language, proxy_url).await?;
@@ -1082,6 +1184,18 @@ fn spawn_scribe_stt_worker(
                                 let _ = ev_tx.send(SttEvent::Final(t.to_string()));
                             }
                             let _ = ev_tx.send(SttEvent::TurnComplete);
+                        }
+                        "keyterms_updated" => {
+                            eprintln!(
+                                "[gemini-stream] Scribe keyterms updated: count={}",
+                                v["keyterm_count"]
+                            );
+                        }
+                        "keyterms_update_rejected" => {
+                            eprintln!(
+                                "[gemini-stream] Scribe keyterms rejected: {}",
+                                clip_text(&txt, 180)
+                            );
                         }
                         mt @ (
                             "error"
@@ -2709,7 +2823,7 @@ async fn main() {
 mod tests {
     use super::{
         InitialPrerollFilter, StreamConfig, build_scribe_ws_url, build_session_prompt,
-        parse_prompt_modules, resolve_get_context, sanitize_transcript,
+        parse_prompt_modules, parse_stt_keyterms, resolve_get_context, sanitize_transcript,
     };
     use gemini_rt_common::{
         gemini_declarations, proxy_from_network, scribe_language_code, stt_language_codes,
@@ -2957,25 +3071,78 @@ mod tests {
 
     #[test]
     fn scribe_ws_url_sets_language_and_multilang_mode() {
-        let u2 = build_scribe_ws_url("scribe_v2_realtime", "ru-en");
+        let u2 = build_scribe_ws_url("scribe_v2_realtime", "ru-en", &[]);
         assert!(u2.contains("model_id=scribe_v2_realtime"));
         assert!(u2.contains("language_code=ru"));
         assert!(!u2.contains("multilang_mode"));
 
-        let u3 = build_scribe_ws_url("scribe_v3_live", "ru-en");
+        let u3 = build_scribe_ws_url("scribe_v3_live", "ru-en", &[]);
         assert!(u3.contains("model_id=scribe_v3_live"));
         assert!(u3.contains("language_code=ru"));
         assert!(u3.contains("multilang_mode=true"));
 
-        let u3_ru = build_scribe_ws_url("scribe_v3_live", "ru");
+        let u3_ru = build_scribe_ws_url("scribe_v3_live", "ru", &[]);
         assert!(u3_ru.contains("language_code=ru"));
         assert!(!u3_ru.contains("multilang_mode"));
 
-        let u2_en = build_scribe_ws_url("scribe_v2_realtime", "en");
+        let u2_en = build_scribe_ws_url("scribe_v2_realtime", "en", &[]);
         assert!(u2_en.contains("language_code=en"));
 
-        let u2_auto = build_scribe_ws_url("scribe_v2_realtime", "auto");
+        let u2_auto = build_scribe_ws_url("scribe_v2_realtime", "auto", &[]);
         assert!(!u2_auto.contains("language_code="));
+    }
+
+    #[test]
+    fn parse_stt_keyterms_handles_delimiters_comments_dedup_and_limits() {
+        let raw = "\n# comment line\nTeppo, Теппо; Teppo\n  My   Mix  \n\n";
+        assert_eq!(
+            parse_stt_keyterms(raw),
+            vec!["Teppo".to_string(), "Теппо".to_string(), "My Mix".to_string()]
+        );
+
+        let long = "a".repeat(80);
+        let clipped = parse_stt_keyterms(&long);
+        assert_eq!(clipped.len(), 1);
+        assert_eq!(clipped[0].chars().count(), 50);
+
+        let many = (0..150)
+            .map(|i| format!("t{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let parsed_many = parse_stt_keyterms(&many);
+        assert_eq!(parsed_many.len(), 100);
+
+        // 25 unique 45-char terms -> 22 * 45 = 990 <= 1000, 23rd would be 1035 > 1000
+        let total_cap_input = (0..25)
+            .map(|i| format!("{:02}{}", i, "x".repeat(43)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed_cap = parse_stt_keyterms(&total_cap_input);
+        assert_eq!(parsed_cap.len(), 22);
+        assert_eq!(
+            parsed_cap.iter().map(|s| s.chars().count()).sum::<usize>(),
+            990
+        );
+    }
+
+    #[test]
+    fn scribe_ws_url_encodes_keyterms() {
+        let terms = vec!["Teppo".into(), "Теппо".into(), "My Mix".into()];
+        let u = build_scribe_ws_url("scribe_v2_realtime", "ru-en", &terms);
+        let parsed = url::Url::parse(&u).expect("valid URL");
+        let kt: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| k == "keyterms")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            kt,
+            vec![
+                ("keyterms".into(), "Teppo".into()),
+                ("keyterms".into(), "Теппо".into()),
+                ("keyterms".into(), "My Mix".into()),
+            ]
+        );
     }
 
     #[test]

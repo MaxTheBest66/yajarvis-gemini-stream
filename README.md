@@ -6,7 +6,7 @@
 
 ---
 
-## Что умеет (`v1.4.1`)
+## Что умеет (`v1.4.2`)
 
 - **Гибкий потоковый конвейер STT → LLM → TTS:**
   - **STT:** Google Gemini (`gemini-transcribe-1`, `gemini-3.5-transcribe`, `gemini-transcribe-live-1`, `gemini-3.5-transcribe-live`) **или ElevenLabs Scribe Realtime** (`scribe_v2_realtime`, `scribe_v3_live` — потоковое распознавание по WebSocket за `~160–200 мс`).
@@ -14,6 +14,7 @@
   - **TTS:** потоковый синтез 24 кГц PCM (`gemini-3.8-flash-lite-tts`, `gemini-3.8-flash-tts`) через `POST /v1beta/interactions` (`stream: true`).
 - **Встроенный VPN YaJarvis и свой прокси:** через право `network` (`min_core: "0.11.8"`) Gemini и ElevenLabs Scribe автоматически работают через встроенный VPN колонки (SOCKS5h маршрут плагинов), либо через указанный вручную `proxy_url`.
 - **Выбор языка (`language`):** `ru-en` (по умолчанию: русский основной, но английские названия/термины тоже распознаются и озвучиваются), `ru`, `en`, `uk-en`, `auto` — передаётся в Gemini STT, ElevenLabs Scribe и Gemini TTS.
+- **Словарь для STT (ElevenLabs Scribe `keyterms`):** поле `stt_keyterms` принимает список редких слов, ников артистов и названий через запятую, `;` или с новой строки (до 100 слов, до 50 символов на слово, суммарно до 1000 символов). Передаётся в `scribe_v2_realtime` / `scribe_v3_live` через URL-параметры WebSocket с автоматическим fallback на `update_keyterms`.
 - **Обрезка слова активации (`preroll`):** ядро YaJarvis отправляет сторонним Realtime-плагинам полный 3-секундный буфер (`96 КБ`), включая слово «Джарвис», которое STT часто превращает в ложные префиксы («Да, есть», «Здравствуйте» и т. п.). Плагин детектирует эту стартовую пачку и обрезает её до отправки в STT (ползунок `2000–3000 мс`, по умолчанию `2900 мс`), экономя ещё и 3 секунды аудио на каждом запросе.
 - **Модульность промпта, сжатие и кэш Gemini (`get_context`):**
   - `prompt_compact` сжимает `systemInstruction` (убирает воду, дубликаты правил ядра и YouTube-простыню) и описания инструментов `tools` с сохранением всех `parametersJsonSchema`.
@@ -38,6 +39,7 @@
 - **`tts_model`** — `gemini-3.8-flash-lite-tts` *(по умолчанию)*, `gemini-3.8-flash-tts`.
 - **`voice`** — голос озвучки (`Orus`, `Fola`, `Puck`, `Kore`, `Charon`, `Sulafat` и др.).
 - **`language`** — `ru-en` *(по умолчанию)*, `ru`, `en`, `uk-en`, `auto`.
+- **`stt_keyterms`** — словарь редких слов/ников для ElevenLabs Scribe через запятую, `;` или с новой строки (например: `Teppo, Теппо`; строки с `#` игнорируются; пусто — выключено).
 
 ### 3. Диалог и микрофон
 - **`silence_ms`** — пауза конца фразы, ползунок `400–3000 мс` (`1500 мс` по умолчанию).
