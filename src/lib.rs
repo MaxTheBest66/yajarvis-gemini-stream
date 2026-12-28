@@ -25,10 +25,74 @@ pub fn bidi_ws_url(api_key: &str) -> String {
 pub fn language_code(lang: &str) -> &'static str {
     match lang.trim().to_ascii_lowercase().as_str() {
         "en" | "en-us" => "en-US",
-        "uk" | "uk-ua" => "uk-UA",
+        "uk" | "uk-ua" | "uk-en" => "uk-UA",
         "de" | "de-de" => "de-DE",
         _ => "ru-RU",
     }
+}
+
+pub fn stt_language_codes(lang: &str) -> Vec<&'static str> {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "ru-en" => vec!["ru-RU", "en-US"],
+        "ru" => vec!["ru-RU"],
+        "en" => vec!["en-US"],
+        "uk-en" => vec!["uk-UA", "en-US"],
+        "auto" => vec![],
+        _ => vec!["ru-RU", "en-US"],
+    }
+}
+
+pub fn scribe_language_code(lang: &str) -> Option<&'static str> {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "ru-en" | "ru" => Some("ru"),
+        "en" => Some("en"),
+        "uk-en" => Some("uk"),
+        "auto" => None,
+        _ => Some("ru"),
+    }
+}
+
+pub fn tts_language_code(lang: &str) -> Option<&'static str> {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "ru-en" | "ru" => Some("ru-RU"),
+        "en" => Some("en-US"),
+        "uk-en" => Some("uk-UA"),
+        "auto" => None,
+        _ => Some("ru-RU"),
+    }
+}
+
+fn percent_encode_userinfo(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Convert YaJarvis `network` RPC reply into a SOCKS5h proxy URL (or empty string for direct).
+pub fn proxy_from_network(network: &Value) -> Result<String, String> {
+    if let Some(err) = network["error"].as_str().filter(|s| !s.is_empty()) {
+        return Err(err.to_string());
+    }
+    if let Some(socks) = network["socks"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        let user = network["user"].as_str().unwrap_or("");
+        let pass = network["pass"].as_str().unwrap_or("");
+        if !user.is_empty() || !pass.is_empty() {
+            return Ok(format!(
+                "socks5h://{}:{}@{socks}",
+                percent_encode_userinfo(user),
+                percent_encode_userinfo(pass)
+            ));
+        }
+        return Ok(format!("socks5h://{socks}"));
+    }
+    Ok(String::new())
 }
 
 pub fn setting_str(m: &Map<String, Value>, key: &str, default: &str) -> String {
@@ -300,30 +364,88 @@ async fn connect_tcp_with_proxy(
     }
 }
 
-pub async fn connect_gemini_ws(ws_url: &str, proxy_url: &str) -> Result<WsStream, String> {
+pub async fn connect_ws(
+    ws_url: &str,
+    extra_headers: &[(&str, &str)],
+    proxy_url: &str,
+) -> Result<WsStream, String> {
+    use tokio_tungstenite::tungstenite::{
+        client::IntoClientRequest,
+        http::header::{HeaderName, HeaderValue},
+    };
+    let parsed = Url::parse(ws_url).map_err(|e| format!("Неверный WS URL: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "В WS URL не указан хост".to_string())?
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if parsed.scheme() == "ws" { 80 } else { 443 });
+
+    let mut req = ws_url
+        .into_client_request()
+        .map_err(|e| format!("WS request: {e}"))?;
+    for &(name, value) in extra_headers {
+        let h_name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| format!("WS header name {name}: {e}"))?;
+        let h_val =
+            HeaderValue::from_str(value).map_err(|e| format!("WS header value {name}: {e}"))?;
+        req.headers_mut().insert(h_name, h_val);
+    }
+
     let connect_fut = async {
-        let tcp = connect_tcp_with_proxy(GEMINI_HOST, 443, proxy_url).await?;
+        let tcp = connect_tcp_with_proxy(&host, port, proxy_url).await?;
         let tls_cfg = build_tls_config(true)?;
         let connector = TlsConnector::from(Arc::new(tls_cfg));
         let server_name =
-            ServerName::try_from(GEMINI_HOST.to_string()).map_err(|e| format!("DNS name: {e}"))?;
+            ServerName::try_from(host.clone()).map_err(|e| format!("DNS name: {e}"))?;
         let tls = connector
             .connect(server_name, tcp)
             .await
             .map_err(|e| format!("TLS handshake: {e}"))?;
-        let (ws, _resp) = client_async(ws_url, tls)
+        let (ws, _resp) = client_async(req, tls)
             .await
             .map_err(|e| format!("WebSocket handshake: {e}"))?;
         Ok::<WsStream, String>(ws)
     };
     tokio::time::timeout(Duration::from_secs(12), connect_fut)
         .await
-        .map_err(|_| "Таймаут подключения WebSocket к Gemini".to_string())?
+        .map_err(|_| format!("Таймаут подключения WebSocket к {host}"))?
+}
+
+pub async fn connect_gemini_ws(ws_url: &str, proxy_url: &str) -> Result<WsStream, String> {
+    connect_ws(ws_url, &[], proxy_url).await
+}
+
+fn compact_tool_description(name: &str, raw: &str) -> String {
+    match name {
+        "bluetooth" => "Bluetooth колонки: status (узнать статус), pair (сопряжение), off (выключить).".into(),
+        "delayed_action" => "Выполнить команду ПОЗЖЕ («выключи свет через 30 мин», «в 23:00 ...»): action=set|list|cancel. Не для таймеров/будильников.".into(),
+        "edit_memory" => "Изменить долгую память о хозяине: запомнить, исправить или забыть факт.".into(),
+        "end_conversation" => "Завершить диалог ТОЛЬКО по явной просьбе замолчать/остановиться/уйти. После вызова ничего не говори.".into(),
+        "get_weather" => "Погода сейчас и прогноз на сегодня/завтра/послезавтра. Если город не назван, не передавай его.".into(),
+        "home_assistant" => "Умный дом Home Assistant (свет, климат, розетки, пылесос, датчики, сценарии, списки дел). Неизвестные entity_id ищи через action=search или get_context(home).".into(),
+        "music_control" => "Управление плеером (Tidal/Bluetooth): пауза, продолжить, следующее/дальше, предыдущее, перемотка (без «назад» — вперёд), лайк, повтор, стоп, что играет.".into(),
+        "play_music" => "Включить музыку в Tidal (основной сервис). Для плейлиста начинай query с «плейлист », для любимых — «мои лайки», для «включи музыку» — «музыка». Переключение трека — через music_control.".into(),
+        "recall_conversation" => "Поиск по архиву прошлых разговоров, когда пользователь ссылается на прошлое.".into(),
+        "schedule" => "Локальные будильники (action=set_alarm, всегда для «разбуди»/«будильник»), таймеры (set_timer), напоминания, cancel/remaining/extend/snooze/dismiss/set_default_alarm_music.".into(),
+        "set_speaker_volume" => "Громкость колонки 0..10. Без level — узнать текущую; с level — выставить.".into(),
+        "speaker_scenario" => "Регулярные сценарии колонки по фразе или ежедневному расписанию.".into(),
+        "tidal_list_playlists" => "Список плейлистов, миксов (My Daily Discovery, My Mix 1–8) и альбомов в Tidal.".into(),
+        "tidal_shuffle" => "Перемешать (шаффл) текущую очередь Tidal.".into(),
+        _ => {
+            if raw.chars().count() > 240 {
+                clip_text(raw, 240)
+            } else {
+                raw.to_string()
+            }
+        }
+    }
 }
 
 /// Convert YaJarvis tools to Gemini `functionDeclarations` sorted deterministically by name
 /// (maximizing implicit prompt cache hits across turns and sessions).
-pub fn gemini_declarations(tools: &[Value], non_blocking: bool) -> Vec<Value> {
+pub fn gemini_declarations(tools: &[Value], non_blocking: bool, compact: bool) -> Vec<Value> {
     let mut decls: Vec<Value> = tools
         .iter()
         .filter(|tool| tool["type"] == "function")
@@ -332,9 +454,15 @@ pub fn gemini_declarations(tools: &[Value], non_blocking: bool) -> Vec<Value> {
             if name.is_empty() {
                 return None;
             }
+            let raw_desc = tool["description"].as_str().unwrap_or("");
+            let desc = if compact {
+                compact_tool_description(name, raw_desc)
+            } else {
+                raw_desc.to_string()
+            };
             let mut decl = json!({
                 "name": name,
-                "description": tool["description"].as_str().unwrap_or("")
+                "description": desc
             });
             if let Some(schema) = tool.get("parameters").filter(|s| s.is_object()) {
                 decl["parametersJsonSchema"] = schema.clone();

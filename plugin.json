@@ -1,8 +1,8 @@
 {
   "id": "gemini-stream",
   "name": "Gemini Поток (STT-LLM-TTS)",
-  "version": "1.2.1",
-  "description": "Потоковый текстовый каскад STT → LLM → TTS внутри Realtime-плагина: строгий командный стиль, защита от эха (слышит только триггерные фразы во время речи), почти как Live по скорости и сильно дешевле по API.",
+  "version": "1.4.1",
+  "description": "Потоковый текстовый каскад STT → LLM → TTS внутри Realtime-плагина: Gemini или ElevenLabs Scribe Realtime STT, встроенный VPN YaJarvis, выбор языка, модульный кэшируемый промпт с get_context.",
   "author": "MaxTheBest66",
   "homepage": "https://github.com/MaxTheBest66/yajarvis-gemini-stream",
   "kind": "rust",
@@ -12,30 +12,58 @@
   "category": "assistant",
   "icon": "zap",
   "provides": ["realtime"],
-  "min_core": "0.11.2",
+  "permissions": ["network"],
+  "min_core": "0.11.8",
   "settings": [
     {
       "key": "api_key",
+      "section": "Подключение и ключи",
       "label": "Gemini API ключ",
       "type": "password",
       "hint": "Ключ Google AI Studio (Paid Tier)."
     },
     {
+      "key": "elevenlabs_api_key",
+      "section": "Подключение и ключи",
+      "label": "ElevenLabs API ключ (для Scribe)",
+      "type": "password",
+      "hint": "Нужен только если в STT выбран scribe_v2_realtime или scribe_v3_live."
+    },
+    {
+      "key": "use_jarvis_vpn",
+      "section": "Подключение и ключи",
+      "label": "Встроенный VPN YaJarvis",
+      "type": "bool",
+      "default": true,
+      "hint": "Если поле «Свой прокси» пустое, Gemini и ElevenLabs Scribe пойдут через встроенный VPN колонки."
+    },
+    {
+      "key": "proxy_url",
+      "section": "Подключение и ключи",
+      "label": "Свой прокси (вместо VPN)",
+      "type": "password",
+      "hint": "socks5://user:pass@host:port или http://host:port (пусто — встроенный VPN YaJarvis или напрямую)."
+    },
+    {
       "key": "stt_model",
-      "label": "Модель распознавания (STT)",
+      "section": "Модели и голос",
+      "label": "Распознавание речи (STT)",
       "type": "select",
       "default": "gemini-transcribe-1",
       "options": [
         "gemini-transcribe-1",
         "gemini-3.5-transcribe",
         "gemini-transcribe-live-1",
-        "gemini-3.5-transcribe-live"
+        "gemini-3.5-transcribe-live",
+        "scribe_v2_realtime",
+        "scribe_v3_live"
       ],
-      "hint": "gemini-transcribe-1 / 3.5-transcribe — точный пакетный WAV (~600мс); *-live — потоковый WebSocket (~150мс)."
+      "hint": "gemini-transcribe-1 / 3.5-transcribe — пакетный WAV; *-live и ElevenLabs scribe_v2_realtime / scribe_v3_live — потоковый WebSocket."
     },
     {
       "key": "llm_model",
-      "label": "Модель LLM",
+      "section": "Модели и голос",
+      "label": "Модель ответа (LLM)",
       "type": "select",
       "default": "gemini-3.5-flash-lite",
       "options": [
@@ -48,7 +76,8 @@
     },
     {
       "key": "tts_model",
-      "label": "Модель TTS",
+      "section": "Модели и голос",
+      "label": "Озвучка (TTS)",
       "type": "select",
       "default": "gemini-3.8-flash-lite-tts",
       "options": [
@@ -59,38 +88,123 @@
     },
     {
       "key": "voice",
-      "label": "Голос TTS",
+      "section": "Модели и голос",
+      "label": "Голос озвучки",
       "type": "text",
       "default": "Orus",
       "hint": "Orus, Fola, Puck, Kore, Charon, Sulafat и др."
     },
     {
+      "key": "language",
+      "section": "Модели и голос",
+      "label": "Язык (STT и TTS)",
+      "type": "select",
+      "default": "ru-en",
+      "options": [
+        "ru-en",
+        "ru",
+        "en",
+        "uk-en",
+        "auto"
+      ],
+      "hint": "ru-en — по умолчанию русский, но английские слова/названия тоже распознаются и озвучиваются; ru — только русский; en — английский; uk-en — украинский + английский; auto — автоопределение."
+    },
+    {
+      "key": "silence_ms",
+      "section": "Диалог и микрофон",
+      "label": "Пауза конца фразы",
+      "type": "range",
+      "min": 400,
+      "max": 3000,
+      "step": 50,
+      "unit": "мс",
+      "default": 1500,
+      "hint": "Сколько миллисекунд тишины ждать после речи."
+    },
+    {
       "key": "echo_guard",
-      "label": "Защита от самоперебивания (эхо)",
+      "section": "Диалог и микрофон",
+      "label": "Защита от эха",
       "type": "select",
       "default": "mute_while_speaking",
       "options": ["mute_while_speaking", "low_sensitivity", "off"],
       "hint": "mute_while_speaking — не слушает собственный голос колонки (+550мс хвост); локальные триггерные фразы («Стоп» и др.) продолжают работать."
     },
     {
-      "key": "silence_ms",
-      "label": "Пауза конца фразы (мс)",
-      "type": "number",
-      "default": 1500,
-      "hint": "Сколько миллисекунд тишины ждать после речи (450–2500)."
-    },
-    {
       "key": "close_after_music",
-      "label": "Завершать диалог после запуска музыки",
+      "section": "Диалог и микрофон",
+      "label": "Закрывать диалог после включения музыки",
       "type": "bool",
       "default": true,
       "hint": "Сразу закрывать сессию после фразы подтверждения, чтобы колонка не слушала играющую музыку."
     },
     {
-      "key": "proxy_url",
-      "label": "Прокси (SOCKS5 / HTTP)",
-      "type": "password",
-      "hint": "socks5://user:pass@host:port или http://host:port (пусто — напрямую)."
+      "key": "trim_wake_preroll",
+      "section": "Диалог и микрофон",
+      "label": "Обрезать слово активации (preroll)",
+      "type": "bool",
+      "default": true,
+      "hint": "Вырезает 3-секундный буфер ядра со словом «Джарвис» до отправки в STT, чтобы оно не превращалось в ложные слова вроде «Да, есть» или «Здравствуйте»."
+    },
+    {
+      "key": "wake_preroll_trim_ms",
+      "section": "Диалог и микрофон",
+      "label": "Сколько обрезать из preroll",
+      "type": "range",
+      "min": 2000,
+      "max": 3000,
+      "step": 50,
+      "unit": "мс",
+      "default": 2900,
+      "hint": "По умолчанию 2900 мс (оставляет 100 мс перед командой). Уменьши до 2700–2800 мс, если съедается начало фразы; увеличь до 2950–3000 мс, если проскакивает хвост имени."
+    },
+    {
+      "key": "prompt_compact",
+      "section": "Модульность промпта и кэш",
+      "label": "Сжимать системный промпт и описания инструментов",
+      "type": "bool",
+      "default": true,
+      "hint": "Убирает воду, дубликаты правил ядра и YouTube-простыню, сокращает описания tools с сохранением всех параметров."
+    },
+    {
+      "key": "prompt_cache_mode",
+      "section": "Модульность промпта и кэш",
+      "label": "Динамику в Function Calling (для кэша)",
+      "type": "bool",
+      "default": true,
+      "hint": "Принудительно выносит дату/время, снимок Home Assistant и память из systemInstruction в мгновенный локальный инструмент get_context — системный промпт остаётся неизменным и кэшируется Gemini."
+    },
+    {
+      "key": "prompt_session_only_history",
+      "section": "Модульность промпта и кэш",
+      "label": "История только на время текущего диалога",
+      "type": "bool",
+      "default": true,
+      "hint": "Вырезает из системного промпта прошлые реплики за предыдущие дни. Контекст живёт только пока открыт текущий диалог; прошлое доступно через recall_conversation."
+    },
+    {
+      "key": "prompt_keep_music",
+      "section": "Модульность промпта и кэш",
+      "label": "Держать правила музыки в системном промпте",
+      "type": "bool",
+      "default": true,
+      "hint": "Оставляет короткие правила Tidal/музыки в статичном systemInstruction, чтобы музыка запускалась без лишних вызовов."
+    },
+    {
+      "key": "prompt_keep_ha_in_system",
+      "section": "Модульность промпта и кэш",
+      "label": "Держать снимок Home Assistant в системном промпте",
+      "type": "bool",
+      "default": false,
+      "hint": "Выкл (рекомендуется для кэша): устройства и датчики отдаются через get_context(home) / home_assistant. Вкл: вставляет текущие состояния прямо в промпт."
+    },
+    {
+      "key": "prompt_keep_memory_in_system",
+      "section": "Модульность промпта и кэш",
+      "label": "Держать досье памяти в системном промпте",
+      "type": "bool",
+      "default": false,
+      "hint": "Выкл (рекомендуется для кэша): досье доступно через get_context(memory). Вкл: вставляет досье прямо в промпт."
     }
   ]
 }

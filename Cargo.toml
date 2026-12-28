@@ -1,6 +1,6 @@
 [package]
 name = "yajarvis-gemini-stream"
-version = "1.2.1"
+version = "1.4.1"
 edition = "2024"
 description = "Streaming text STT-LLM-TTS Gemini Realtime plugin for YaJarvis (pure Rust, low cost, echo-guarded)"
 license = "MIT"

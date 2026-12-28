@@ -2,7 +2,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use futures_util::{SinkExt, StreamExt};
 use gemini_rt_common::{
     GEMINI_API_BASE, WsStream, bidi_ws_url, build_http_client, clip_text, connect_gemini_ws,
-    emit_pcm_chunks, gemini_declarations, setting_bool, setting_str, setting_str_raw, setting_u64,
+    connect_ws, emit_pcm_chunks, gemini_declarations, proxy_from_network, scribe_language_code,
+    setting_bool, setting_str, setting_str_raw, setting_u64, stt_language_codes, tts_language_code,
 };
 use jarvis_plugin_sdk::{
     Map, Plugin, Response, Value, json,
@@ -25,6 +26,92 @@ const PRE_ROLL_MAX_BYTES: usize = 32_000 * 5 / 10; // 500ms pre-roll
 const ECHO_TAIL_MS: u64 = 550;
 const ALSA_START_LATENCY_MS: u64 = 180;
 
+// jarvisd sends the full 3.0s (96,000 B) st.ring preroll to third-party Realtime plugins
+// as a rapid burst (200ms / 6,400B chunks every 20ms). Trim it before STT so the wake word
+// «Джарвис» is never transcribed into garbage prefixes like «Да, есть» or «Здравствуйте».
+const JARVIS_PREROLL_FULL_BYTES: usize = 96_000;
+const JARVIS_PREROLL_DETECT_BYTES: usize = 88_000;
+const BURST_CHUNK_MIN_BYTES: usize = 1_920; // 60ms
+const BURST_MAX_WALL_MS: u64 = 550;
+const BURST_DETECT_MAX_WALL_MS: u128 = 900;
+const MAX_OPEN_MS_FOR_PREROLL_TRIM: u128 = 2_200;
+const VAD_FRAME_BYTES: usize = 640; // 20ms @ 16kHz s16le
+
+struct InitialPrerollFilter {
+    done: bool,
+    trim_bytes: usize,
+    tail_keep_bytes: usize,
+    started_at: Option<Instant>,
+    buf: Vec<u8>,
+}
+
+impl InitialPrerollFilter {
+    fn new(open_elapsed_ms: u128, enabled_cfg: bool, trim_ms: u64) -> Self {
+        let enabled = enabled_cfg && open_elapsed_ms < MAX_OPEN_MS_FOR_PREROLL_TRIM;
+        let trim_bytes = (trim_ms.clamp(2000, 3000) as usize) * 32;
+        let tail_keep_bytes = JARVIS_PREROLL_FULL_BYTES.saturating_sub(trim_bytes);
+        Self {
+            done: !enabled,
+            trim_bytes,
+            tail_keep_bytes,
+            started_at: None,
+            buf: Vec::new(),
+        }
+    }
+
+    fn finish_with_buf(&mut self, wall_ms: u128) -> (Vec<u8>, Option<(usize, usize, u128)>) {
+        self.done = true;
+        let total = self.buf.len();
+        if total >= JARVIS_PREROLL_DETECT_BYTES && wall_ms <= BURST_DETECT_MAX_WALL_MS {
+            let drop_bytes = self
+                .trim_bytes
+                .min(total.saturating_sub(self.tail_keep_bytes));
+            let kept = self.buf.split_off(drop_bytes);
+            self.buf.clear();
+            (kept, Some((total, drop_bytes, wall_ms)))
+        } else {
+            (std::mem::take(&mut self.buf), None)
+        }
+    }
+
+    fn push(&mut self, pcm: Vec<u8>, now: Instant) -> Option<(Vec<u8>, Option<(usize, usize, u128)>)> {
+        if self.done {
+            return Some((pcm, None));
+        }
+        let start = *self.started_at.get_or_insert(now);
+        let wall_ms = now.saturating_duration_since(start).as_millis();
+        let chunk_len = pcm.len();
+        self.buf.extend_from_slice(&pcm);
+
+        if self.buf.len() >= JARVIS_PREROLL_FULL_BYTES && wall_ms <= BURST_DETECT_MAX_WALL_MS {
+            self.done = true;
+            let total = self.buf.len();
+            let drop_bytes = self.trim_bytes.min(total);
+            let kept = self.buf.split_off(drop_bytes);
+            self.buf.clear();
+            return Some((kept, Some((total, drop_bytes, wall_ms))));
+        }
+
+        if chunk_len < BURST_CHUNK_MIN_BYTES || wall_ms >= u128::from(BURST_MAX_WALL_MS) {
+            return Some(self.finish_with_buf(wall_ms));
+        }
+
+        None
+    }
+
+    fn flush_if_timed_out(&mut self, now: Instant) -> Option<(Vec<u8>, Option<(usize, usize, u128)>)> {
+        if self.done || self.buf.is_empty() {
+            return None;
+        }
+        let start = self.started_at?;
+        let wall_ms = now.saturating_duration_since(start).as_millis();
+        if wall_ms >= u128::from(BURST_MAX_WALL_MS) {
+            return Some(self.finish_with_buf(wall_ms));
+        }
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EchoGuard {
     MuteWhileSpeaking,
@@ -45,33 +132,63 @@ impl EchoGuard {
 #[derive(Clone, Debug)]
 struct StreamConfig {
     api_key: String,
+    elevenlabs_api_key: String,
     stt_model: String,
+    language: String,
     llm_model: String,
     tts_model: String,
     voice: String,
     echo_guard: EchoGuard,
     silence_ms: u64,
     close_after_music: bool,
+    trim_wake_preroll: bool,
+    wake_preroll_trim_ms: u64,
+    use_jarvis_vpn: bool,
     proxy_url: String,
+    prompt_compact: bool,
+    prompt_cache_mode: bool,
+    prompt_session_only_history: bool,
+    prompt_keep_music: bool,
+    prompt_keep_ha_in_system: bool,
+    prompt_keep_memory_in_system: bool,
 }
 
 impl StreamConfig {
     fn from_map(m: &Map<String, Value>) -> Self {
         Self {
             api_key: setting_str_raw(m, "api_key"),
+            elevenlabs_api_key: setting_str_raw(m, "elevenlabs_api_key"),
             stt_model: setting_str(m, "stt_model", "gemini-transcribe-1"),
+            language: setting_str(m, "language", "ru-en"),
             llm_model: setting_str(m, "llm_model", "gemini-3.5-flash-lite"),
             tts_model: setting_str(m, "tts_model", "gemini-3.8-flash-lite-tts"),
             voice: setting_str(m, "voice", "Orus"),
             echo_guard: EchoGuard::parse(&setting_str(m, "echo_guard", "mute_while_speaking")),
             silence_ms: setting_u64(m, "silence_ms", 1500, 400, 3000),
             close_after_music: setting_bool(m, "close_after_music", true),
+            trim_wake_preroll: setting_bool(m, "trim_wake_preroll", true),
+            wake_preroll_trim_ms: setting_u64(m, "wake_preroll_trim_ms", 2900, 2000, 3000),
+            use_jarvis_vpn: setting_bool(m, "use_jarvis_vpn", true),
             proxy_url: setting_str_raw(m, "proxy_url"),
+            prompt_compact: setting_bool(m, "prompt_compact", true),
+            prompt_cache_mode: setting_bool(m, "prompt_cache_mode", true),
+            prompt_session_only_history: setting_bool(m, "prompt_session_only_history", true),
+            prompt_keep_music: setting_bool(m, "prompt_keep_music", true),
+            prompt_keep_ha_in_system: setting_bool(m, "prompt_keep_ha_in_system", false),
+            prompt_keep_memory_in_system: setting_bool(m, "prompt_keep_memory_in_system", false),
         }
     }
 
+    fn is_scribe_stt(&self) -> bool {
+        self.stt_model.starts_with("scribe_")
+    }
+
+    fn is_gemini_live_stt(&self) -> bool {
+        self.stt_model.contains("-live") && !self.is_scribe_stt()
+    }
+
     fn is_live_stt(&self) -> bool {
-        self.stt_model.contains("-live")
+        self.is_scribe_stt() || self.is_gemini_live_stt()
     }
 }
 
@@ -132,6 +249,12 @@ impl StreamPlugin {
         if cfg.api_key.is_empty() {
             return Err("Не задан Gemini API ключ в настройках плагина Gemini Поток".into());
         }
+        if cfg.is_scribe_stt() && cfg.elevenlabs_api_key.is_empty() {
+            return Err(
+                "Не задан ElevenLabs API ключ в настройках плагина Gemini Поток (нужен для Scribe Realtime)"
+                    .into(),
+            );
+        }
         let voice = if !cfg.voice.is_empty() {
             cfg.voice.clone()
         } else if !req_voice.is_empty() {
@@ -139,18 +262,42 @@ impl StreamPlugin {
         } else {
             "Orus".into()
         };
-        let http = self.http_client(&cfg.proxy_url)?;
+
+        let (effective_proxy, proxy_mode) = if !cfg.proxy_url.is_empty() {
+            (cfg.proxy_url.clone(), "custom_proxy")
+        } else if cfg.use_jarvis_vpn {
+            match self
+                .host
+                .call("network", Value::Null, Duration::from_secs(2))
+                .await
+            {
+                Ok(v) => {
+                    let p = proxy_from_network(&v)?;
+                    let mode = if p.is_empty() { "direct" } else { "vpn" };
+                    (p, mode)
+                }
+                Err(e) => {
+                    eprintln!("[gemini-stream] network RPC unavailable ({e}), using direct");
+                    (String::new(), "direct")
+                }
+            }
+        } else {
+            (String::new(), "direct")
+        };
+
+        let http = self.http_client(&effective_proxy)?;
 
         let t0 = Instant::now();
-        let stt_ws = if cfg.is_live_stt() {
-            Some(connect_stt_ws(&cfg.api_key, &cfg.stt_model, &cfg.proxy_url).await?)
+        let initial_stt = if cfg.is_live_stt() {
+            Some(connect_live_stt(&cfg, &effective_proxy).await?)
         } else {
             None
         };
+        let open_elapsed_ms = t0.elapsed().as_millis();
         eprintln!(
-            "[gemini-stream] session {id} ready in {}ms (stt={}, llm={}, tts={}, voice={voice}, silence={}ms)",
-            t0.elapsed().as_millis(),
+            "[gemini-stream] session {id} ready in {open_elapsed_ms}ms (stt={}, lang={}, llm={}, tts={}, voice={voice}, silence={}ms, net={proxy_mode})",
             cfg.stt_model,
+            cfg.language,
             cfg.llm_model,
             cfg.tts_model,
             cfg.silence_ms
@@ -171,11 +318,13 @@ impl StreamPlugin {
             run_stream_session(
                 id,
                 cfg,
+                effective_proxy,
                 voice,
                 instructions,
                 tools,
                 http,
-                stt_ws,
+                initial_stt,
+                open_elapsed_ms,
                 rx,
                 host,
                 sessions,
@@ -418,16 +567,130 @@ impl AdaptiveVad {
     }
 }
 
-async fn connect_stt_ws(api_key: &str, model: &str, proxy_url: &str) -> Result<WsStream, String> {
+enum LiveStt {
+    Gemini(WsStream),
+    Scribe(WsStream),
+}
+
+fn build_scribe_ws_url(model: &str, language: &str) -> String {
+    let mut url = format!(
+        "wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id={model}&audio_format=pcm_16000&commit_strategy=manual"
+    );
+    if let Some(code) = scribe_language_code(language) {
+        url.push_str("&language_code=");
+        url.push_str(code);
+    }
+    if model == "scribe_v3_live" && matches!(language.trim().to_ascii_lowercase().as_str(), "ru-en" | "uk-en" | "auto") {
+        url.push_str("&multilang_mode=true");
+    }
+    url
+}
+
+async fn connect_scribe_ws(
+    api_key: &str,
+    model: &str,
+    language: &str,
+    proxy_url: &str,
+) -> Result<WsStream, String> {
+    let url = build_scribe_ws_url(model, language);
+    let mut ws = connect_ws(&url, &[("xi-api-key", api_key)], proxy_url).await?;
+    let wait = async {
+        while let Some(item) = ws.next().await {
+            let msg = item.map_err(|e| format!("Scribe setup recv: {e}"))?;
+            match msg {
+                Message::Text(t) => {
+                    let v: Value =
+                        serde_json::from_str(&t).map_err(|e| format!("Scribe JSON: {e}"))?;
+                    let mt = v["message_type"].as_str().unwrap_or("");
+                    if mt == "session_started" {
+                        return Ok(());
+                    }
+                    if matches!(
+                        mt,
+                        "auth_error" | "error" | "quota_exceeded" | "rate_limited" | "input_error"
+                    ) {
+                        let detail = v["error"].as_str().unwrap_or(mt);
+                        return Err(format!("Scribe ({model}): {detail}"));
+                    }
+                }
+                Message::Binary(b) => {
+                    let v: Value =
+                        serde_json::from_slice(&b).map_err(|e| format!("Scribe JSON: {e}"))?;
+                    let mt = v["message_type"].as_str().unwrap_or("");
+                    if mt == "session_started" {
+                        return Ok(());
+                    }
+                    if matches!(
+                        mt,
+                        "auth_error" | "error" | "quota_exceeded" | "rate_limited" | "input_error"
+                    ) {
+                        let detail = v["error"].as_str().unwrap_or(mt);
+                        return Err(format!("Scribe ({model}): {detail}"));
+                    }
+                }
+                Message::Close(f) => {
+                    return Err(format!(
+                        "Scribe WS closed on setup: {}",
+                        f.map(|x| format!("{} {}", x.code, x.reason))
+                            .unwrap_or_default()
+                    ));
+                }
+                Message::Ping(p) => {
+                    let _ = ws.send(Message::Pong(p)).await;
+                }
+                _ => {}
+            }
+        }
+        Err("Scribe WS EOF before session_started".into())
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .map_err(|_| format!("Таймаут подключения Scribe ({model})"))??;
+    Ok(ws)
+}
+
+async fn connect_live_stt(cfg: &StreamConfig, proxy_url: &str) -> Result<LiveStt, String> {
+    if cfg.is_scribe_stt() {
+        let ws = connect_scribe_ws(&cfg.elevenlabs_api_key, &cfg.stt_model, &cfg.language, proxy_url).await?;
+        Ok(LiveStt::Scribe(ws))
+    } else {
+        let ws = connect_stt_ws(&cfg.api_key, &cfg.stt_model, &cfg.language, proxy_url).await?;
+        Ok(LiveStt::Gemini(ws))
+    }
+}
+
+fn spawn_stt_worker(
+    stt: LiveStt,
+    cmd_rx: mpsc::Receiver<SttMsg>,
+    ev_tx: mpsc::UnboundedSender<SttEvent>,
+) {
+    match stt {
+        LiveStt::Gemini(ws) => spawn_live_stt_worker(ws, cmd_rx, ev_tx),
+        LiveStt::Scribe(ws) => spawn_scribe_stt_worker(ws, cmd_rx, ev_tx),
+    }
+}
+
+async fn connect_stt_ws(
+    api_key: &str,
+    model: &str,
+    language: &str,
+    proxy_url: &str,
+) -> Result<WsStream, String> {
     let url = bidi_ws_url(api_key);
     let mut ws = connect_gemini_ws(&url, proxy_url).await?;
+    let lang_codes = stt_language_codes(language);
+    let input_audio_tx = if lang_codes.is_empty() {
+        json!({})
+    } else {
+        json!({"languageCodes": lang_codes})
+    };
     let setup = json!({
         "setup": {
             "model": format!("models/{model}"),
             "generationConfig": {
                 "responseModalities": ["TEXT"]
             },
-            "inputAudioTranscription": {}
+            "inputAudioTranscription": input_audio_tx
         }
     });
     ws.send(Message::Text(setup.to_string().into()))
@@ -500,13 +763,85 @@ fn wrap_pcm16_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
 }
 
 /// Batch REST transcription for `gemini-transcribe-1` / `gemini-3.5-transcribe`.
+/// Uses `/v1beta/interactions` when language hints are configured, with automatic fallback to `:generateContent`.
 async fn batch_transcribe(
     http: &Client,
     api_key: &str,
     stt_model: &str,
+    language: &str,
     pcm_16k: &[u8],
 ) -> Result<String, String> {
     let wav = wrap_pcm16_wav(pcm_16k, 16_000);
+    let wav_b64 = B64.encode(&wav);
+    let codes = stt_language_codes(language);
+
+    if !codes.is_empty() {
+        let url = format!("{GEMINI_API_BASE}/interactions");
+        let body = json!({
+            "model": stt_model,
+            "input": [{
+                "type": "audio",
+                "data": &wav_b64,
+                "mime_type": "audio/wav"
+            }],
+            "generation_config": {
+                "transcription_config": {
+                    "language_codes": codes
+                }
+            },
+            "store": false
+        });
+        let resp = http
+            .post(&url)
+            .header("x-goog-api-key", api_key)
+            .json(&body)
+            .send()
+            .await;
+        match resp {
+            Ok(r) if r.status().is_success() => {
+                let val: Value = r
+                    .json()
+                    .await
+                    .map_err(|e| format!("Batch STT Interactions JSON: {e}"))?;
+                let mut texts = Vec::new();
+                if let Some(outputs) = val.get("outputs").and_then(Value::as_array) {
+                    for o in outputs {
+                        if let Some(t) = o.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            texts.push(t.to_string());
+                        }
+                    }
+                }
+                if texts.is_empty()
+                    && let Some(steps) = val.get("steps").and_then(Value::as_array)
+                {
+                    for s in steps {
+                        if let Some(content) = s.get("content").and_then(Value::as_array) {
+                            for c in content {
+                                if let Some(t) = c.get("text").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()) {
+                                    texts.push(t.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(texts.join(" "));
+            }
+            Ok(r) if r.status().as_u16() == 400 => {
+                let err = r.text().await.unwrap_or_default();
+                eprintln!(
+                    "[gemini-stream] batch STT /interactions returned 400 ({}), falling back to generateContent",
+                    clip_text(&err, 140)
+                );
+            }
+            Ok(r) => {
+                let st = r.status();
+                let err = r.text().await.unwrap_or_default();
+                return Err(format!("Batch STT HTTP {st}: {}", clip_text(&err, 220)));
+            }
+            Err(e) => return Err(format!("Batch STT HTTP: {e}")),
+        }
+    }
+
     let url = format!("{GEMINI_API_BASE}/models/{stt_model}:generateContent");
     let body = json!({
         "contents": [{
@@ -514,7 +849,7 @@ async fn batch_transcribe(
             "parts": [{
                 "inlineData": {
                     "mimeType": "audio/wav",
-                    "data": B64.encode(&wav)
+                    "data": &wav_b64
                 }
             }]
         }]
@@ -662,20 +997,420 @@ fn spawn_live_stt_worker(
     });
 }
 
+fn spawn_scribe_stt_worker(
+    ws: WsStream,
+    mut cmd_rx: mpsc::Receiver<SttMsg>,
+    ev_tx: mpsc::UnboundedSender<SttEvent>,
+) {
+    tokio::spawn(async move {
+        let (mut sink, mut stream) = ws.split();
+        loop {
+            tokio::select! {
+                biased;
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(SttMsg::Audio(pcm)) => {
+                            let msg = json!({
+                                "message_type": "input_audio_chunk",
+                                "audio_base_64": B64.encode(&pcm),
+                                "commit": false,
+                                "sample_rate": 16000
+                            });
+                            if let Err(e) = sink.send(Message::Text(msg.to_string().into())).await {
+                                let _ = ev_tx.send(SttEvent::Closed(format!("scribe send audio: {e}")));
+                                break;
+                            }
+                        }
+                        Some(SttMsg::EndStream) => {
+                            let msg = json!({
+                                "message_type": "input_audio_chunk",
+                                "audio_base_64": "",
+                                "commit": true,
+                                "sample_rate": 16000
+                            });
+                            if let Err(e) = sink.send(Message::Text(msg.to_string().into())).await {
+                                let _ = ev_tx.send(SttEvent::Closed(format!("scribe send commit: {e}")));
+                                break;
+                            }
+                        }
+                        Some(SttMsg::Close) | None => {
+                            let _ = sink.send(Message::Close(None)).await;
+                            break;
+                        }
+                    }
+                }
+                incoming = stream.next() => {
+                    let Some(item) = incoming else {
+                        let _ = ev_tx.send(SttEvent::Closed("EOF".into()));
+                        break;
+                    };
+                    let msg = match item {
+                        Ok(m) => m,
+                        Err(e) => {
+                            let _ = ev_tx.send(SttEvent::Closed(format!("read: {e}")));
+                            break;
+                        }
+                    };
+                    let txt = match msg {
+                        Message::Text(t) => t.to_string(),
+                        Message::Binary(b) => match String::from_utf8(b.to_vec()) {
+                            Ok(s) => s,
+                            Err(_) => continue,
+                        },
+                        Message::Ping(p) => {
+                            let _ = sink.send(Message::Pong(p)).await;
+                            continue;
+                        }
+                        Message::Close(f) => {
+                            let why = f.map(|x| format!("{} {}", x.code, x.reason)).unwrap_or_else(|| "closed".into());
+                            let _ = ev_tx.send(SttEvent::Closed(why));
+                            break;
+                        }
+                        _ => continue,
+                    };
+                    let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+                        continue;
+                    };
+                    match v["message_type"].as_str().unwrap_or("") {
+                        "partial_transcript" => {
+                            if let Some(t) = v["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                let _ = ev_tx.send(SttEvent::Interim(t.to_string()));
+                            }
+                        }
+                        "committed_transcript" | "committed_transcript_with_timestamps" => {
+                            if let Some(t) = v["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                let _ = ev_tx.send(SttEvent::Final(t.to_string()));
+                            }
+                            let _ = ev_tx.send(SttEvent::TurnComplete);
+                        }
+                        mt @ (
+                            "error"
+                            | "auth_error"
+                            | "quota_exceeded"
+                            | "input_error"
+                            | "rate_limited"
+                            | "commit_throttled"
+                            | "transcriber_error"
+                        ) => {
+                            let detail = v["error"].as_str().unwrap_or(mt);
+                            let _ = ev_tx.send(SttEvent::Closed(format!("{mt}: {detail}")));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[derive(Clone, Debug, Default)]
+struct PromptModules {
+    persona: String,
+    music_rules: String,
+    city: String,
+    room: String,
+    now_line: String,
+    ha_snapshot: String,
+    memory_dossier: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SessionContext {
+    now_line: String,
+    ha_snapshot: String,
+    memory_dossier: String,
+    session_only_history: bool,
+}
+
+fn parse_prompt_modules(raw: &str) -> PromptModules {
+    let text = raw.trim();
+    if text.is_empty() {
+        return PromptModules::default();
+    }
+
+    let first_para = text.split("\n\n").next().unwrap_or("").trim();
+    let (persona, music_rules) = if let Some(idx) = first_para.find("Музыка (Tidal):") {
+        (
+            first_para[..idx].trim().to_string(),
+            first_para[idx..].trim().to_string(),
+        )
+    } else {
+        (first_para.to_string(), String::new())
+    };
+
+    let mut city = String::new();
+    if let Some(idx) = text.find("Хозяин живёт в городе ") {
+        let after = &text[idx + "Хозяин живёт в городе ".len()..];
+        let end = after
+            .find(['—', '-', '.', '\n', ','])
+            .unwrap_or(after.len());
+        city = after[..end].trim().to_string();
+    }
+
+    let mut room = String::new();
+    if let Some(idx) = text.find("Колонка стоит в комнате «") {
+        let after = &text[idx + "Колонка стоит в комнате «".len()..];
+        if let Some(end) = after.find('»') {
+            room = after[..end].trim().to_string();
+        }
+    } else if let Some(idx) = text.find("находится в комнате ") {
+        let after = &text[idx + "находится в комнате ".len()..];
+        let end = after.find(['.', ',', '\n', '(']).unwrap_or(after.len());
+        room = after[..end].trim().to_string();
+    }
+
+    let now_line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("Сейчас "))
+        .unwrap_or("")
+        .to_string();
+
+    let mut ha_snapshot = String::new();
+    if let Some(idx) = text.find("Home Assistant:") {
+        let after_ha = &text[idx..];
+        let body_start = after_ha.find("\n[").map(|p| p + 1).unwrap_or(0);
+        let slice = &after_ha[body_start..];
+        let end = slice
+            .find("\n\nКолонка стоит в комнате")
+            .or_else(|| slice.find("Колонка стоит в комнате"))
+            .or_else(|| slice.find("\nОтвечай кратко"))
+            .unwrap_or(slice.len());
+        ha_snapshot = slice[..end].trim().to_string();
+    }
+
+    let mut memory_dossier = String::new();
+    if let Some(idx) = text.find("Что ты знаешь о хозяине") {
+        let slice = &text[idx..];
+        let end = slice
+            .find("Последние реплики дословно")
+            .or_else(|| slice.find("Говори в характере"))
+            .unwrap_or(slice.len());
+        memory_dossier = slice[..end].trim().to_string();
+    }
+
+    // If raw doesn't contain any YaJarvis markers, treat the whole string as persona.
+    let has_markers = !city.is_empty()
+        || !room.is_empty()
+        || !now_line.is_empty()
+        || !ha_snapshot.is_empty()
+        || !memory_dossier.is_empty()
+        || !music_rules.is_empty()
+        || text.contains("Постоянное правило колонки:");
+
+    let persona = if has_markers {
+        persona
+    } else {
+        text.to_string()
+    };
+
+    PromptModules {
+        persona,
+        music_rules,
+        city,
+        room,
+        now_line,
+        ha_snapshot,
+        memory_dossier,
+    }
+}
+
+fn strip_verbatim_history(raw: &str) -> String {
+    if let Some(start) = raw.find("Последние реплики дословно")
+        && let Some(rel_end) = raw[start..].find("Говори в характере")
+    {
+        let mut out = String::with_capacity(raw.len() - rel_end);
+        out.push_str(raw[..start].trim_end());
+        out.push_str("\n\n");
+        out.push_str(raw[start + rel_end..].trim_start());
+        out
+    } else {
+        raw.to_string()
+    }
+}
+
+const COMPACT_TIDAL_RULES: &str = "Музыка (Tidal): «трек/песня X» -> play_music(query=\"трек X\"); «альбом/группа — альбом» -> query=\"альбом <группа> <альбом>\"; «группа X» -> query=\"группа X\"; «плейлист/микс X» -> query=\"плейлист X\"; «мой плейлист/любимые» -> query=\"мне нравится\". Иностранные названия пиши латиницей. Шаффл -> tidal_shuffle.";
+const DEFAULT_PERSONA: &str = "Ты — «Джарвис», голосовой помощник в умной колонке. Говори кратко, живо и по делу на русском.";
+
+fn build_session_prompt(raw: &str, cfg: &StreamConfig) -> (String, SessionContext, bool) {
+    let mods = parse_prompt_modules(raw);
+    let ctx = SessionContext {
+        now_line: mods.now_line.clone(),
+        ha_snapshot: mods.ha_snapshot.clone(),
+        memory_dossier: mods.memory_dossier.clone(),
+        session_only_history: cfg.prompt_session_only_history,
+    };
+
+    if !cfg.prompt_compact && !cfg.prompt_cache_mode {
+        let base = if raw.trim().is_empty() {
+            DEFAULT_PERSONA.to_string()
+        } else if cfg.prompt_session_only_history {
+            strip_verbatim_history(raw)
+        } else {
+            raw.to_string()
+        };
+        let prompt = format!(
+            "{base}\nОтвечай кратко, естественно для озвучивания голосом, без Markdown, звёздочек и маркированных списков. Если нужно вызвать инструмент, не пиши текст перед вызовом — сначала вызови инструмент, а потом кратко ответь один раз по результату."
+        );
+        return (prompt, ctx, false);
+    }
+
+    // Dynamic sections stay out of systemInstruction whenever prompt_cache_mode is enabled.
+    let include_time = !cfg.prompt_cache_mode && !mods.now_line.is_empty();
+    let include_ha = !cfg.prompt_cache_mode && cfg.prompt_keep_ha_in_system && !mods.ha_snapshot.is_empty();
+    let include_memory = !cfg.prompt_cache_mode
+        && cfg.prompt_keep_memory_in_system
+        && !cfg.prompt_session_only_history
+        && !mods.memory_dossier.is_empty();
+
+    let needs_context_tool = cfg.prompt_cache_mode
+        || !cfg.prompt_keep_ha_in_system
+        || (!cfg.prompt_keep_memory_in_system && !cfg.prompt_session_only_history);
+
+    let mut sections: Vec<String> = Vec::with_capacity(7);
+
+    // 1. Persona (static)
+    let persona = if mods.persona.is_empty() {
+        DEFAULT_PERSONA.to_string()
+    } else {
+        mods.persona.clone()
+    };
+    sections.push(persona);
+
+    // 2. Output format (static)
+    sections.push("Имя: «Джарвис». Язык: русский (отвечай кратко, для озвучки голосом, без Markdown, звёздочек и списков).".into());
+
+    // 3. Static location
+    let mut loc_parts = Vec::new();
+    if !mods.city.is_empty() {
+        loc_parts.push(format!("Город: {}.", mods.city));
+    }
+    if !mods.room.is_empty() {
+        loc_parts.push(format!("Комната колонки: {}.", mods.room));
+    }
+    if !loc_parts.is_empty() {
+        sections.push(loc_parts.join(" "));
+    }
+
+    // 4. Music module (static)
+    if cfg.prompt_keep_music {
+        if !cfg.prompt_compact && !mods.music_rules.is_empty() {
+            sections.push(mods.music_rules.clone());
+        } else {
+            sections.push(COMPACT_TIDAL_RULES.into());
+        }
+    } else {
+        sections.push("Музыка: используй play_music, music_control, tidal_list_playlists, tidal_shuffle.".into());
+    }
+
+    // 5. Optional dynamic modules (only when cache mode is off and explicitly enabled)
+    if include_time {
+        sections.push(mods.now_line.clone());
+    }
+    if include_ha {
+        sections.push(format!("Home Assistant:\n{}", mods.ha_snapshot));
+    }
+    if include_memory {
+        sections.push(mods.memory_dossier.clone());
+    }
+
+    // 6. Compact static rules (no duplicates, no YouTube video essay)
+    let mut rules = vec![
+        "Правила:".to_string(),
+        "- Не пиши текст перед вызовом инструмента — сначала вызови инструмент, затем кратко ответь по результату (для запуска/переключения музыки достаточно 1–2 слов: «Включил», «Готово»).".to_string(),
+    ];
+    if needs_context_tool {
+        let mut items = vec!["дату/время (time)", "снимок устройств и датчиков дома (home)"];
+        if !cfg.prompt_session_only_history {
+            items.push("досье памяти (memory)");
+        }
+        rules.push(format!(
+            "- Актуальные {} запрашивай через get_context(section). Прошлые разговоры — через recall_conversation.",
+            items.join(", ")
+        ));
+    } else if !cfg.prompt_session_only_history {
+        rules.push("- Прошлые разговоры ищи через recall_conversation.".to_string());
+    }
+    rules.push("- Вызывай end_conversation ТОЛЬКО по явной просьбе замолчать, остановиться или уйти; после вызова ничего не говори.".to_string());
+    sections.push(rules.join("\n"));
+
+    (sections.join("\n\n"), ctx, needs_context_tool)
+}
+
+fn get_context_tool_decl() -> Value {
+    json!({
+        "name": "get_context",
+        "description": "Получить актуальные динамические данные колонки: текущие дату и время (time), снимок устройств и датчиков Home Assistant (home), досье памяти (memory) или всё сразу (all).",
+        "parametersJsonSchema": {
+            "type": "object",
+            "properties": {
+                "section": {
+                    "type": "string",
+                    "enum": ["time", "home", "memory", "all"],
+                    "description": "Раздел контекста"
+                }
+            },
+            "required": ["section"]
+        }
+    })
+}
+
+fn resolve_get_context(ctx: &SessionContext, args: &Value) -> String {
+    let section = args["section"].as_str().unwrap_or("all").trim().to_ascii_lowercase();
+    let time_str = if ctx.now_line.is_empty() {
+        "Текущее время недоступно.".to_string()
+    } else {
+        ctx.now_line.clone()
+    };
+    let home_str = if ctx.ha_snapshot.is_empty() {
+        "Список устройств Home Assistant не передан — используй home_assistant(action=\"search\").".to_string()
+    } else {
+        ctx.ha_snapshot.clone()
+    };
+    let mem_str = if ctx.session_only_history {
+        "История прошлых диалогов отключена (режим одного диалога). При явном вопросе о прошлом используй recall_conversation.".to_string()
+    } else if ctx.memory_dossier.is_empty() {
+        "Досье пустое; для прошлых разговоров используй recall_conversation.".to_string()
+    } else {
+        ctx.memory_dossier.clone()
+    };
+
+    match section.as_str() {
+        "time" => time_str,
+        "home" => home_str,
+        "memory" => mem_str,
+        _ => {
+            let mut parts = vec![time_str, home_str];
+            if !ctx.session_only_history {
+                parts.push(mem_str);
+            }
+            parts.join("\n\n")
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_stream_session(
     id: String,
     cfg: StreamConfig,
+    effective_proxy: String,
     voice: String,
     instructions: String,
     tools: Vec<Value>,
     http: Client,
-    initial_stt_ws: Option<WsStream>,
+    initial_stt: Option<LiveStt>,
+    open_elapsed_ms: u128,
     mut rx: mpsc::Receiver<StreamCmd>,
     host: HostLink,
     sessions: Arc<Mutex<HashMap<String, mpsc::Sender<StreamCmd>>>>,
 ) {
     let is_live_stt = cfg.is_live_stt();
+    let mut preroll_filter = InitialPrerollFilter::new(
+        open_elapsed_ms,
+        cfg.trim_wake_preroll,
+        cfg.wake_preroll_trim_ms,
+    );
     let mut vad = AdaptiveVad::new();
     let mut pre_roll: VecDeque<Vec<u8>> = VecDeque::new();
     let mut pre_roll_bytes: usize = 0;
@@ -686,10 +1421,10 @@ async fn run_stream_session(
     let (mut stt_cmd_tx, mut stt_ev_rx): (
         Option<mpsc::Sender<SttMsg>>,
         Option<mpsc::UnboundedReceiver<SttEvent>>,
-    ) = if let Some(ws) = initial_stt_ws {
+    ) = if let Some(stt) = initial_stt {
         let (ctx, crx) = mpsc::channel(128);
         let (etx, erx) = mpsc::unbounded_channel();
-        spawn_live_stt_worker(ws, crx, etx);
+        spawn_stt_worker(stt, crx, etx);
         (Some(ctx), Some(erx))
     } else {
         (None, None)
@@ -716,17 +1451,179 @@ async fn run_stream_session(
         mpsc::unbounded_channel::<(Result<String, String>, Instant)>();
     let mut batch_stt_inflight = false;
 
-    let full_instructions = if instructions.trim().is_empty() {
-        "Ты Джарвис, голосовой ассистент. Отвечай кратко, естественно и живо на русском языке, без Markdown, звёздочек и списков. Если нужно вызвать инструмент, не пиши текст перед вызовом — сначала вызови инструмент, а потом кратко ответь один раз по результату.".into()
-    } else {
-        format!(
-            "{instructions}\nОтвечай кратко, естественно для озвучивания голосом, без Markdown, звёздочек и маркированных списков. Если нужно вызвать инструмент, не пиши текст перед вызовом — сначала вызови инструмент, а потом кратко ответь один раз по результату."
-        )
-    };
-    let tool_decls = gemini_declarations(&tools, false);
+    let (full_instructions, session_ctx, needs_context_tool) =
+        build_session_prompt(&instructions, &cfg);
+    let session_ctx = Arc::new(session_ctx);
+    let mut tool_decls = gemini_declarations(&tools, false, cfg.prompt_compact);
+    if needs_context_tool && !tool_decls.iter().any(|d| d["name"] == "get_context") {
+        tool_decls.push(get_context_tool_decl());
+        tool_decls.sort_by(|a, b| {
+            a["name"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["name"].as_str().unwrap_or(""))
+        });
+    }
+    eprintln!(
+        "[gemini-stream] {id} prompt: raw={}ch -> final={}ch (compact={}, cache={}, session_only={}, music={}, ha={}, mem={}), tools={}",
+        instructions.len(),
+        full_instructions.len(),
+        cfg.prompt_compact,
+        cfg.prompt_cache_mode,
+        cfg.prompt_session_only_history,
+        cfg.prompt_keep_music,
+        cfg.prompt_keep_ha_in_system,
+        cfg.prompt_keep_memory_in_system,
+        tool_decls.len()
+    );
 
     let mut tick = tokio::time::interval(Duration::from_millis(120));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    macro_rules! process_ready_pcm {
+        ($ready_pcm:expr, $trim_info:expr) => {{
+            if let Some((total_b, dropped_b, wall_ms)) = $trim_info {
+                eprintln!(
+                    "[gemini-stream] {id} trimmed jarvisd preroll: burst={total_b}B ({}ms audio in {wall_ms}ms), dropped={dropped_b}B, kept={}B",
+                    total_b / 32,
+                    $ready_pcm.len()
+                );
+            }
+            for frame in $ready_pcm.chunks(VAD_FRAME_BYTES) {
+                if frame.len() < 2 {
+                    continue;
+                }
+                let frame_vec = frame.to_vec();
+                let now = Instant::now();
+                let bot_playing = active_turn_running
+                    || playback_end
+                        .lock()
+                        .unwrap()
+                        .is_some_and(|end| now < end + Duration::from_millis(ECHO_TAIL_MS));
+
+                let (started, ended, barged_in, rms) =
+                    vad.process(&frame_vec, cfg.silence_ms, bot_playing, cfg.echo_guard);
+
+                if barged_in {
+                    eprintln!("[gemini-stream] {id} barge-in (rms={rms:.0})");
+                    if let Some(cancel) = active_cancel.take() {
+                        let _ = cancel.send(true);
+                    }
+                    active_turn_running = false;
+                    *playback_end.lock().unwrap() = None;
+                    let _ = host.realtime_event(&id, "speech_started", Value::Null, false).await;
+                }
+
+                // Echo guard: do NOT feed speaker's own TTS audio into STT!
+                if bot_playing && cfg.echo_guard == EchoGuard::MuteWhileSpeaking && !barged_in {
+                    continue;
+                }
+
+                if started && !barged_in {
+                    // Only send speech_started before first bot audio (prevents accidental flush!).
+                    if !initial_speech_notified && !first_audio_emitted.load(Ordering::Acquire) {
+                        initial_speech_notified = true;
+                        let _ = host.realtime_event(&id, "speech_started", Value::Null, false).await;
+                    }
+                    utterance_buf.clear();
+                    while let Some(chunk) = pre_roll.pop_front() {
+                        pre_roll_bytes = pre_roll_bytes.saturating_sub(chunk.len());
+                        if utterance_buf.len() < MAX_UTTERANCE_BYTES {
+                            utterance_buf.extend_from_slice(&chunk);
+                        }
+                        if is_live_stt {
+                            stt_send_buf.extend_from_slice(&chunk);
+                        }
+                    }
+                }
+
+                if is_live_stt {
+                    // Reconnect live STT WS if it closed or approached 100s idle timeout.
+                    if (stt_cmd_tx.is_none() || stt_last_used.elapsed() > Duration::from_secs(95))
+                        && (vad.speaking || rms > 40.0)
+                    {
+                        if let Ok(stt) = connect_live_stt(&cfg, &effective_proxy).await {
+                            let (ctx, crx) = mpsc::channel(128);
+                            let (etx, erx) = mpsc::unbounded_channel();
+                            spawn_stt_worker(stt, crx, etx);
+                            stt_cmd_tx = Some(ctx);
+                            stt_ev_rx = Some(erx);
+                            stt_last_used = Instant::now();
+                        }
+                    }
+
+                    // Stream mic audio continuously while not bot-muted (or while speaking),
+                    // so even very soft speech at mic_boost_db=5 reaches Google's neural STT!
+                    if !bot_playing || barged_in {
+                        if vad.speaking || ended || rms > 25.0 || stt_sent_bytes > 0 {
+                            if utterance_buf.len() < MAX_UTTERANCE_BYTES {
+                                utterance_buf.extend_from_slice(&frame_vec);
+                            }
+                            stt_send_buf.extend_from_slice(&frame_vec);
+                            if stt_send_buf.len() >= 3200 || ended {
+                                if let Some(tx) = &stt_cmd_tx {
+                                    let chunk = std::mem::take(&mut stt_send_buf);
+                                    stt_sent_bytes += chunk.len();
+                                    let _ = tx.try_send(SttMsg::Audio(chunk));
+                                    stt_last_used = Instant::now();
+                                } else {
+                                    stt_send_buf.clear();
+                                }
+                            }
+                        }
+                    }
+
+                    if ended && stt_sent_bytes > 0 && stt_end_sent_at.is_none() {
+                        eprintln!(
+                            "[gemini-stream] {id} VAD end (noise={:.0}, sent={}B), flushing live STT",
+                            vad.noise_rms, stt_sent_bytes
+                        );
+                        if let Some(tx) = &stt_cmd_tx {
+                            let _ = tx.try_send(SttMsg::EndStream);
+                            stt_end_sent_at = Some(Instant::now());
+                        }
+                    }
+                } else {
+                    // Batch STT mode (`gemini-transcribe-1` / `gemini-3.5-transcribe`)
+                    if vad.speaking || ended {
+                        if utterance_buf.len() < MAX_UTTERANCE_BYTES {
+                            utterance_buf.extend_from_slice(&frame_vec);
+                        }
+                        if ended && !utterance_buf.is_empty() && !batch_stt_inflight {
+                            let pcm_clip = std::mem::take(&mut utterance_buf);
+                            let dur_ms = (pcm_clip.len() / 32) as u64;
+                            eprintln!(
+                                "[gemini-stream] {id} VAD end batch (dur={dur_ms}ms, noise={:.0})",
+                                vad.noise_rms
+                            );
+                            batch_stt_inflight = true;
+                            let _ = host.realtime_event(&id, "working", json!(1), false).await;
+                            let t_end = Instant::now();
+                            let http_c = http.clone();
+                            let key_c = cfg.api_key.clone();
+                            let model_c = cfg.stt_model.clone();
+                            let lang_c = cfg.language.clone();
+                            let tx_c = batch_stt_tx.clone();
+                            tokio::spawn(async move {
+                                let res = batch_transcribe(&http_c, &key_c, &model_c, &lang_c, &pcm_clip).await;
+                                let _ = tx_c.send((res, t_end));
+                            });
+                        }
+                    } else {
+                        pre_roll_bytes += frame_vec.len();
+                        pre_roll.push_back(frame_vec);
+                        while pre_roll_bytes > PRE_ROLL_MAX_BYTES {
+                            if let Some(front) = pre_roll.pop_front() {
+                                pre_roll_bytes = pre_roll_bytes.saturating_sub(front.len());
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }};
+    }
 
     // Helper closure-style macro to launch an LLM->TTS turn cleanly.
     macro_rules! launch_turn {
@@ -762,6 +1659,7 @@ async fn run_stream_session(
                 let http_c = http.clone();
                 let host_c = host.clone();
                 let hist_c = history.clone();
+                let ctx_c = session_ctx.clone();
                 let pb_c = playback_end.clone();
                 let fa_c = first_audio_emitted.clone();
                 let cam_c = closing_after_music.clone();
@@ -780,6 +1678,7 @@ async fn run_stream_session(
                         http_c,
                         host_c,
                         hist_c,
+                        ctx_c,
                         pb_c,
                         fa_c,
                         cam_c,
@@ -921,6 +1820,12 @@ async fn run_stream_session(
                 }
             }
             _ = tick.tick() => {
+                if !closing_after_music.load(Ordering::Acquire)
+                    && let Some((ready_pcm, trim_info)) = preroll_filter.flush_if_timed_out(Instant::now())
+                {
+                    process_ready_pcm!(ready_pcm, trim_info);
+                }
+
                 // Safety net 1: if audioStreamEnd was sent and live STT didn't emit turnComplete within 1.5s,
                 // flush whatever final/interim transcript we already have (never hang 5s!).
                 if let Some(sent_at) = stt_end_sent_at
@@ -945,9 +1850,10 @@ async fn run_stream_session(
                         let _ = host.realtime_event(&id, "working", json!(1), false).await;
                         let http_c = http.clone();
                         let key_c = cfg.api_key.clone();
+                        let lang_c = cfg.language.clone();
                         let tx_c = batch_stt_tx.clone();
                         tokio::spawn(async move {
-                            let res = batch_transcribe(&http_c, &key_c, "gemini-transcribe-1", &pcm).await;
+                            let res = batch_transcribe(&http_c, &key_c, "gemini-transcribe-1", &lang_c, &pcm).await;
                             let _ = tx_c.send((res, sent_at));
                         });
                     }
@@ -1000,6 +1906,7 @@ async fn run_stream_session(
                                 &http_c,
                                 &cfg_c.api_key,
                                 &cfg_c.tts_model,
+                                &cfg_c.language,
                                 &voice_c,
                                 &text,
                                 &host_c,
@@ -1022,132 +1929,10 @@ async fn run_stream_session(
                         if closing_after_music.load(Ordering::Acquire) {
                             continue;
                         }
-                        let now = Instant::now();
-                        let bot_playing = active_turn_running
-                            || playback_end
-                                .lock()
-                                .unwrap()
-                                .is_some_and(|end| now < end + Duration::from_millis(ECHO_TAIL_MS));
-
-                        let (started, ended, barged_in, rms) =
-                            vad.process(&pcm, cfg.silence_ms, bot_playing, cfg.echo_guard);
-
-                        if barged_in {
-                            eprintln!("[gemini-stream] {id} barge-in (rms={rms:.0})");
-                            if let Some(cancel) = active_cancel.take() {
-                                let _ = cancel.send(true);
-                            }
-                            active_turn_running = false;
-                            *playback_end.lock().unwrap() = None;
-                            let _ = host.realtime_event(&id, "speech_started", Value::Null, false).await;
-                        }
-
-                        // Echo guard: do NOT feed speaker's own TTS audio into STT!
-                        if bot_playing && cfg.echo_guard == EchoGuard::MuteWhileSpeaking && !barged_in {
+                        let Some((ready_pcm, trim_info)) = preroll_filter.push(pcm, Instant::now()) else {
                             continue;
-                        }
-
-                        if started && !barged_in {
-                            // Only send speech_started before first bot audio (prevents accidental flush!).
-                            if !initial_speech_notified && !first_audio_emitted.load(Ordering::Acquire) {
-                                initial_speech_notified = true;
-                                let _ = host.realtime_event(&id, "speech_started", Value::Null, false).await;
-                            }
-                            utterance_buf.clear();
-                            while let Some(chunk) = pre_roll.pop_front() {
-                                pre_roll_bytes = pre_roll_bytes.saturating_sub(chunk.len());
-                                if utterance_buf.len() < MAX_UTTERANCE_BYTES {
-                                    utterance_buf.extend_from_slice(&chunk);
-                                }
-                                if is_live_stt {
-                                    stt_send_buf.extend_from_slice(&chunk);
-                                }
-                            }
-                        }
-
-                        if is_live_stt {
-                            // Reconnect live STT WS if it closed or approached 100s idle timeout.
-                            if (stt_cmd_tx.is_none() || stt_last_used.elapsed() > Duration::from_secs(95))
-                                && (vad.speaking || rms > 40.0)
-                            {
-                                if let Ok(ws) = connect_stt_ws(&cfg.api_key, &cfg.stt_model, &cfg.proxy_url).await {
-                                    let (ctx, crx) = mpsc::channel(128);
-                                    let (etx, erx) = mpsc::unbounded_channel();
-                                    spawn_live_stt_worker(ws, crx, etx);
-                                    stt_cmd_tx = Some(ctx);
-                                    stt_ev_rx = Some(erx);
-                                    stt_last_used = Instant::now();
-                                }
-                            }
-
-                            // Stream mic audio continuously while not bot-muted (or while speaking),
-                            // so even very soft speech at mic_boost_db=5 reaches Google's neural STT!
-                            if !bot_playing || barged_in {
-                                if vad.speaking || ended || rms > 25.0 || stt_sent_bytes > 0 {
-                                    if utterance_buf.len() < MAX_UTTERANCE_BYTES {
-                                        utterance_buf.extend_from_slice(&pcm);
-                                    }
-                                    stt_send_buf.extend_from_slice(&pcm);
-                                    if stt_send_buf.len() >= 3200 || ended {
-                                        if let Some(tx) = &stt_cmd_tx {
-                                            let chunk = std::mem::take(&mut stt_send_buf);
-                                            stt_sent_bytes += chunk.len();
-                                            let _ = tx.try_send(SttMsg::Audio(chunk));
-                                            stt_last_used = Instant::now();
-                                        } else {
-                                            stt_send_buf.clear();
-                                        }
-                                    }
-                                }
-                            }
-
-                            if ended && stt_sent_bytes > 0 && stt_end_sent_at.is_none() {
-                                eprintln!(
-                                    "[gemini-stream] {id} VAD end (noise={:.0}, sent={}B), flushing live STT",
-                                    vad.noise_rms, stt_sent_bytes
-                                );
-                                if let Some(tx) = &stt_cmd_tx {
-                                    let _ = tx.try_send(SttMsg::EndStream);
-                                    stt_end_sent_at = Some(Instant::now());
-                                }
-                            }
-                        } else {
-                            // Batch STT mode (`gemini-transcribe-1` / `gemini-3.5-transcribe`)
-                            if vad.speaking || ended {
-                                if utterance_buf.len() < MAX_UTTERANCE_BYTES {
-                                    utterance_buf.extend_from_slice(&pcm);
-                                }
-                                if ended && !utterance_buf.is_empty() && !batch_stt_inflight {
-                                    let pcm_clip = std::mem::take(&mut utterance_buf);
-                                    let dur_ms = (pcm_clip.len() / 32) as u64;
-                                    eprintln!(
-                                        "[gemini-stream] {id} VAD end batch (dur={dur_ms}ms, noise={:.0})",
-                                        vad.noise_rms
-                                    );
-                                    batch_stt_inflight = true;
-                                    let _ = host.realtime_event(&id, "working", json!(1), false).await;
-                                    let t_end = Instant::now();
-                                    let http_c = http.clone();
-                                    let key_c = cfg.api_key.clone();
-                                    let model_c = cfg.stt_model.clone();
-                                    let tx_c = batch_stt_tx.clone();
-                                    tokio::spawn(async move {
-                                        let res = batch_transcribe(&http_c, &key_c, &model_c, &pcm_clip).await;
-                                        let _ = tx_c.send((res, t_end));
-                                    });
-                                }
-                            } else {
-                                pre_roll_bytes += pcm.len();
-                                pre_roll.push_back(pcm);
-                                while pre_roll_bytes > PRE_ROLL_MAX_BYTES {
-                                    if let Some(front) = pre_roll.pop_front() {
-                                        pre_roll_bytes = pre_roll_bytes.saturating_sub(front.len());
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
+                        };
+                        process_ready_pcm!(ready_pcm, trim_info);
                     }
                 }
             }
@@ -1270,6 +2055,7 @@ async fn run_llm_tts_turn(
     http: Client,
     host: HostLink,
     history: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    session_ctx: Arc<SessionContext>,
     playback_end: Arc<Mutex<Option<Instant>>>,
     first_audio_emitted: Arc<AtomicBool>,
     closing_after_music: Arc<AtomicBool>,
@@ -1311,6 +2097,7 @@ async fn run_llm_tts_turn(
                 &http_tts,
                 &cfg_tts.api_key,
                 &cfg_tts.tts_model,
+                &cfg_tts.language,
                 &voice_tts,
                 &sentence,
                 &host_tts,
@@ -1412,10 +2199,15 @@ async fn run_llm_tts_turn(
         for (name, args) in out.tool_calls {
             let host_t = host.clone();
             let id_t = id.clone();
+            let ctx_t = session_ctx.clone();
             futs.push(async move {
-                let res = match host_t.realtime_tool(&id_t, &name, args.clone()).await {
-                    Ok(s) => s,
-                    Err(e) => format!("Ошибка инструмента: {e}"),
+                let res = if name == "get_context" {
+                    resolve_get_context(&ctx_t, &args)
+                } else {
+                    match host_t.realtime_tool(&id_t, &name, args.clone()).await {
+                        Ok(s) => s,
+                        Err(e) => format!("Ошибка инструмента: {e}"),
+                    }
                 };
                 (name, args, res)
             });
@@ -1648,6 +2440,7 @@ async fn stream_tts_sentence(
     http: &Client,
     api_key: &str,
     tts_model: &str,
+    language: &str,
     voice: &str,
     text: &str,
     host: &HostLink,
@@ -1659,6 +2452,11 @@ async fn stream_tts_sentence(
     first_hook: Option<(Instant, Arc<AtomicBool>, Arc<Mutex<Option<u128>>>)>,
 ) -> Result<(), String> {
     let url = format!("{GEMINI_API_BASE}/interactions");
+    let mut speech_cfg = json!({ "voice": voice });
+    let lang_code = tts_language_code(language);
+    if let Some(code) = lang_code {
+        speech_cfg["language"] = json!(code);
+    }
     let body = json!({
         "model": tts_model,
         "input": [{
@@ -1670,13 +2468,13 @@ async fn stream_tts_sentence(
         }],
         "response_format": { "type": "audio" },
         "generation_config": {
-            "speech_config": [{ "voice": voice }]
+            "speech_config": [speech_cfg]
         },
         "stream": true,
         "store": false
     });
 
-    let resp = http
+    let mut resp = http
         .post(&url)
         .header("x-goog-api-key", api_key)
         .json(&body)
@@ -1687,7 +2485,45 @@ async fn stream_tts_sentence(
     if !resp.status().is_success() {
         let status = resp.status();
         let err_body = resp.text().await.unwrap_or_default();
-        return Err(format!("TTS HTTP {status}: {}", clip_text(&err_body, 220)));
+        if status.as_u16() == 400
+            && lang_code.is_some()
+            && err_body.to_ascii_lowercase().contains("language")
+        {
+            eprintln!(
+                "[gemini-stream] TTS rejected language ({}), retrying without language field",
+                clip_text(&err_body, 140)
+            );
+            let fallback_body = json!({
+                "model": tts_model,
+                "input": [{
+                    "type": "user_input",
+                    "content": [{
+                        "type": "text",
+                        "text": text
+                    }]
+                }],
+                "response_format": { "type": "audio" },
+                "generation_config": {
+                    "speech_config": [{ "voice": voice }]
+                },
+                "stream": true,
+                "store": false
+            });
+            resp = http
+                .post(&url)
+                .header("x-goog-api-key", api_key)
+                .json(&fallback_body)
+                .send()
+                .await
+                .map_err(|e| format!("TTS HTTP retry send: {e}"))?;
+            if !resp.status().is_success() {
+                let st2 = resp.status();
+                let eb2 = resp.text().await.unwrap_or_default();
+                return Err(format!("TTS HTTP {st2}: {}", clip_text(&eb2, 220)));
+            }
+        } else {
+            return Err(format!("TTS HTTP {status}: {}", clip_text(&err_body, 220)));
+        }
     }
 
     let mut stream = resp.bytes_stream();
@@ -1763,11 +2599,38 @@ async fn stream_tts_sentence(
     Ok(())
 }
 
+fn strip_audio_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '(' || ch == '[' {
+            let close = if ch == '(' { ')' } else { ']' };
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close)
+                && rel_end <= 32
+                && !chars[i + 1..i + 1 + rel_end].iter().any(|&c| c == '(' || c == '[')
+            {
+                i += rel_end + 2;
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn sanitize_transcript(raw: &str) -> Option<String> {
     const WAKE_PREFIXES: &[&str] = &[
         "эй джарвис",
         "hey jarvis",
         "джарвис",
+        "жарвис",
+        "джарис",
         "jarvis",
         "алиса",
         "alice",
@@ -1782,7 +2645,8 @@ fn sanitize_transcript(raw: &str) -> Option<String> {
         })
     }
 
-    let mut cur = trim_edges(raw);
+    let cleaned_tags = strip_audio_tags(raw);
+    let mut cur = trim_edges(&cleaned_tags);
     loop {
         let lower = cur.to_lowercase();
         let mut stripped = false;
@@ -1843,7 +2707,128 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_transcript;
+    use super::{
+        InitialPrerollFilter, StreamConfig, build_scribe_ws_url, build_session_prompt,
+        parse_prompt_modules, resolve_get_context, sanitize_transcript,
+    };
+    use gemini_rt_common::{
+        gemini_declarations, proxy_from_network, scribe_language_code, stt_language_codes,
+        tts_language_code,
+    };
+    use jarvis_plugin_sdk::{Map, json};
+    use std::time::{Duration, Instant};
+
+    fn sample_yajarvis_prompt(now: &str, light_state: &str, history_line: &str) -> String {
+        format!(
+            "Ты — «Джарвис», голосовой помощник в умной колонке. Говоришь по-русски. Музыка (Tidal): если хозяин говорит «трек …» — вызывай play_music.\n\n\
+             Хозяин живёт в городе Минск — погода, время и новости по умолчанию для него.\n\n\
+             Если нужные показатели уже даны в контексте — отвечай сразу числами и фактами без пауз и без фраз «секунду, гляну». Быстрые локальные инструменты вызывай молча.\n\n\
+             Что ты знаешь о хозяине (досье, копится всё время):\n- Колонка находится в комнате Bedroom.\n\n\
+             Конспект недавних разговоров:\n26.12: Слушал Tidal.\n\n\
+             Последние реплики дословно (время — у хозяина):\n{history_line}\n{}\n\n\
+             Говори в характере, который описан в самом начале.\n\n\
+             Постоянное правило колонки: когда сам подбираешь видео, выбирай то, что понятно БЕЗ экрана. Подходят подкасты, интервью, беседы, лекции, рассказы и аудиокниги.\n\n\
+             Если нужные данные уже есть в контексте — сразу называй их в ответе, без «Секунду, гляну» и «Сейчас проверю». Для быстрых локальных инструментов вызывай инструмент молча.\n\n\
+             {now}\n\n\
+             Home Assistant: полный доступ к умному дому.\n[Bedroom]\nlight.main «Основной свет»: {light_state}\n\n\
+             Колонка стоит в комнате «Bedroom». Если хозяин не назвал комнату — имеется в виду эта комната.",
+            "20:00 Человек: включи музыку\n20:00 Джарвис: Включил.\n".repeat(12)
+        )
+    }
+
+    #[test]
+    fn prompt_cache_mode_is_invariant_across_time_ha_and_history() {
+        let cfg = StreamConfig::from_map(&Map::new());
+        let p1 = sample_yajarvis_prompt(
+            "Сейчас 28.12.2026 20:57, понедельник.",
+            "включено",
+            "20:32 Человек: Ты чей? My Daily Discovery",
+        );
+        let p2 = sample_yajarvis_prompt(
+            "Сейчас 28.12.2026 22:15, понедельник.",
+            "выключено",
+            "21:55 Человек: включи свет\n21:56 Человек: выключи свет",
+        );
+        let (out1, ctx1, need_tool1) = build_session_prompt(&p1, &cfg);
+        let (out2, ctx2, need_tool2) = build_session_prompt(&p2, &cfg);
+        assert!(need_tool1 && need_tool2);
+        assert_eq!(out1, out2, "cached systemInstruction must be byte-for-byte identical");
+        assert!(out1.len() < p1.len());
+        assert!(!out1.contains("20:57"));
+        assert!(!out1.contains("Ты чей"));
+        assert!(!out1.contains("Постоянное правило колонки"));
+        assert!(!out1.contains("light.main"));
+        assert!(out1.contains("Музыка (Tidal)"));
+        assert!(out1.contains("Город: Минск."));
+        assert!(out1.contains("Комната колонки: Bedroom."));
+
+        assert!(resolve_get_context(&ctx1, &json!({"section": "time"})).contains("20:57"));
+        assert!(resolve_get_context(&ctx2, &json!({"section": "home"})).contains("выключено"));
+        let mem = resolve_get_context(&ctx1, &json!({"section": "memory"}));
+        assert!(mem.contains("отключена"));
+        let all = resolve_get_context(&ctx1, &json!({"section": "all"}));
+        assert!(all.contains("20:57") && all.contains("включено") && !all.contains("досье"));
+    }
+
+    #[test]
+    fn prompt_modules_respect_music_ha_and_memory_toggles() {
+        let raw = sample_yajarvis_prompt(
+            "Сейчас 28.12.2026 21:00, понедельник.",
+            "включено",
+            "20:00 Человек: тест",
+        );
+        let mods = parse_prompt_modules(&raw);
+        assert_eq!(mods.city, "Минск");
+        assert_eq!(mods.room, "Bedroom");
+        assert!(mods.ha_snapshot.contains("light.main"));
+        assert!(mods.memory_dossier.contains("Конспект недавних разговоров"));
+        assert!(!mods.memory_dossier.contains("20:00 Человек: тест"));
+
+        let mut cfg = StreamConfig::from_map(&Map::new());
+        cfg.prompt_keep_music = false;
+        let (no_music, _, _) = build_session_prompt(&raw, &cfg);
+        assert!(!no_music.contains("альбом/группа"));
+        assert!(no_music.contains("play_music"));
+
+        cfg.prompt_cache_mode = false;
+        cfg.prompt_keep_ha_in_system = true;
+        cfg.prompt_keep_memory_in_system = true;
+        cfg.prompt_session_only_history = false;
+        let (with_dyn, ctx_dyn, need_tool) = build_session_prompt(&raw, &cfg);
+        assert!(!need_tool);
+        assert!(with_dyn.contains("light.main"));
+        assert!(with_dyn.contains("21:00"));
+        assert!(with_dyn.contains("Конспект недавних разговоров"));
+        assert!(!with_dyn.contains("20:00 Человек: тест"));
+        assert!(resolve_get_context(&ctx_dyn, &json!({"section": "memory"})).contains("досье"));
+    }
+
+    #[test]
+    fn gemini_declarations_compact_shrinks_descriptions_and_keeps_schema() {
+        let schema = json!({"type": "object", "properties": {"query": {"type": "string"}}});
+        let tools = vec![
+            json!({
+                "type": "function",
+                "name": "play_music",
+                "description": "Очень длинное описание инструмента ".repeat(20),
+                "parameters": schema.clone()
+            }),
+            json!({
+                "type": "function",
+                "name": "bluetooth",
+                "description": "Длинное описание bluetooth ".repeat(10)
+            }),
+        ];
+        let full = gemini_declarations(&tools, false, false);
+        let compact = gemini_declarations(&tools, false, true);
+        assert_eq!(compact[0]["name"], "bluetooth");
+        assert_eq!(compact[1]["name"], "play_music");
+        assert_eq!(compact[1]["parametersJsonSchema"], schema);
+        assert!(
+            compact[1]["description"].as_str().unwrap().len()
+                < full[1]["description"].as_str().unwrap().len()
+        );
+    }
 
     #[test]
     fn sanitize_transcript_filters_wake_and_noise() {
@@ -1860,6 +2845,18 @@ mod tests {
             Some("включи мой микс 2")
         );
         assert_eq!(
+            sanitize_transcript("жарвис, включи музыку").as_deref(),
+            Some("включи музыку")
+        );
+        assert_eq!(
+            sanitize_transcript("(кашляет) какая погода").as_deref(),
+            Some("какая погода")
+        );
+        assert_eq!(
+            sanitize_transcript("[laughter] привет").as_deref(),
+            Some("привет")
+        );
+        assert_eq!(
             sanitize_transcript("Jarvis, my mix three.").as_deref(),
             Some("my mix three")
         );
@@ -1867,5 +2864,131 @@ mod tests {
             sanitize_transcript("какая погода").as_deref(),
             Some("какая погода")
         );
+    }
+
+    #[test]
+    fn preroll_filter_trims_full_3s_burst_and_keeps_hold() {
+        let t0 = Instant::now();
+        let mut f = InitialPrerollFilter::new(350, true, 2900);
+        // 15 chunks x 6,400 B = 96,000 B (3.0s) in 280ms
+        let mut out = None;
+        for i in 0..15 {
+            let chunk = vec![(i as u8).wrapping_add(1); 6_400];
+            let res = f.push(chunk, t0 + Duration::from_millis(i * 20));
+            if i < 14 {
+                assert!(res.is_none());
+            } else {
+                out = res;
+            }
+        }
+        let (kept, info) = out.expect("15th chunk should trigger trim");
+        assert_eq!(kept.len(), 3_200);
+        assert_eq!(info, Some((96_000, 92_800, 280)));
+        assert!(kept.iter().all(|&b| b == 15));
+
+        // Subsequent hold chunks pass straight through untouched
+        let hold1 = vec![0xAA; 6_400];
+        let hold2 = vec![0xBB; 6_400];
+        let (p1, i1) = f.push(hold1.clone(), t0 + Duration::from_millis(300)).unwrap();
+        let (p2, i2) = f.push(hold2.clone(), t0 + Duration::from_millis(320)).unwrap();
+        assert_eq!(p1, hold1);
+        assert_eq!(p2, hold2);
+        assert!(i1.is_none() && i2.is_none());
+
+        // Custom trim_ms = 2700 -> drops 86,400 B, keeps 9,600 B
+        let mut f_custom = InitialPrerollFilter::new(300, true, 2700);
+        let (kept_c, info_c) = f_custom.push(vec![7; 96_000], t0).unwrap();
+        assert_eq!(kept_c.len(), 9_600);
+        assert_eq!(info_c, Some((96_000, 86_400, 0)));
+    }
+
+    #[test]
+    fn preroll_filter_preserves_short_burst_and_slow_open_and_flushes_on_timeout() {
+        let t0 = Instant::now();
+        // Disabled via config -> never trims
+        let mut f_off = InitialPrerollFilter::new(300, false, 2900);
+        let (kept_off, info_off) = f_off.push(vec![5; 96_000], t0).unwrap();
+        assert_eq!(kept_off.len(), 96_000);
+        assert!(info_off.is_none());
+
+        // Short play_reply burst (2 x 6,400 B + 640 B live chunk) -> no trim
+        let mut f = InitialPrerollFilter::new(300, true, 2900);
+        assert!(f.push(vec![1; 6_400], t0).is_none());
+        assert!(f.push(vec![2; 6_400], t0 + Duration::from_millis(20)).is_none());
+        let (kept, info) = f.push(vec![3; 640], t0 + Duration::from_millis(40)).unwrap();
+        assert_eq!(kept.len(), 13_440);
+        assert!(info.is_none());
+
+        // Slow open (>= 2200ms) -> disabled, never trims even >= 96 KB
+        let mut f_slow = InitialPrerollFilter::new(2_500, true, 2900);
+        let (kept, info) = f_slow.push(vec![9; 96_000], t0).unwrap();
+        assert_eq!(kept.len(), 96_000);
+        assert!(info.is_none());
+
+        // Timeout flush when no more chunks arrive
+        let mut f_to = InitialPrerollFilter::new(300, true, 2900);
+        assert!(f_to.push(vec![4; 6_400], t0).is_none());
+        assert!(f_to.flush_if_timed_out(t0 + Duration::from_millis(200)).is_none());
+        let (kept, info) = f_to.flush_if_timed_out(t0 + Duration::from_millis(600)).unwrap();
+        assert_eq!(kept.len(), 6_400);
+        assert!(info.is_none());
+    }
+
+    #[test]
+    fn language_helpers_map_all_presets() {
+        assert_eq!(stt_language_codes("ru-en"), vec!["ru-RU", "en-US"]);
+        assert_eq!(stt_language_codes("ru"), vec!["ru-RU"]);
+        assert_eq!(stt_language_codes("en"), vec!["en-US"]);
+        assert_eq!(stt_language_codes("uk-en"), vec!["uk-UA", "en-US"]);
+        assert!(stt_language_codes("auto").is_empty());
+
+        assert_eq!(scribe_language_code("ru-en"), Some("ru"));
+        assert_eq!(scribe_language_code("ru"), Some("ru"));
+        assert_eq!(scribe_language_code("en"), Some("en"));
+        assert_eq!(scribe_language_code("uk-en"), Some("uk"));
+        assert_eq!(scribe_language_code("auto"), None);
+
+        assert_eq!(tts_language_code("ru-en"), Some("ru-RU"));
+        assert_eq!(tts_language_code("ru"), Some("ru-RU"));
+        assert_eq!(tts_language_code("en"), Some("en-US"));
+        assert_eq!(tts_language_code("uk-en"), Some("uk-UA"));
+        assert_eq!(tts_language_code("auto"), None);
+    }
+
+    #[test]
+    fn scribe_ws_url_sets_language_and_multilang_mode() {
+        let u2 = build_scribe_ws_url("scribe_v2_realtime", "ru-en");
+        assert!(u2.contains("model_id=scribe_v2_realtime"));
+        assert!(u2.contains("language_code=ru"));
+        assert!(!u2.contains("multilang_mode"));
+
+        let u3 = build_scribe_ws_url("scribe_v3_live", "ru-en");
+        assert!(u3.contains("model_id=scribe_v3_live"));
+        assert!(u3.contains("language_code=ru"));
+        assert!(u3.contains("multilang_mode=true"));
+
+        let u3_ru = build_scribe_ws_url("scribe_v3_live", "ru");
+        assert!(u3_ru.contains("language_code=ru"));
+        assert!(!u3_ru.contains("multilang_mode"));
+
+        let u2_en = build_scribe_ws_url("scribe_v2_realtime", "en");
+        assert!(u2_en.contains("language_code=en"));
+
+        let u2_auto = build_scribe_ws_url("scribe_v2_realtime", "auto");
+        assert!(!u2_auto.contains("language_code="));
+    }
+
+    #[test]
+    fn proxy_from_network_handles_vpn_direct_and_error() {
+        assert_eq!(
+            proxy_from_network(&json!({"socks": "127.0.0.1:1080", "user": "u:1", "pass": "p@ss"})).unwrap(),
+            "socks5h://u%3A1:p%40ss@127.0.0.1:1080"
+        );
+        assert_eq!(
+            proxy_from_network(&json!({"socks": "127.0.0.1:1080"})).unwrap(),
+            "socks5h://127.0.0.1:1080"
+        );
+        assert_eq!(proxy_from_network(&json!({})).unwrap(), "");
+        assert!(proxy_from_network(&json!({"error": "VPN blocked"})).is_err());
     }
 }
