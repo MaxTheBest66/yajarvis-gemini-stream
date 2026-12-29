@@ -1,7 +1,7 @@
 {
   "id": "gemini-stream",
   "name": "Gemini Поток (STT-LLM-TTS)",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "Потоковый текстовый каскад STT → LLM → TTS внутри Realtime-плагина: Gemini или ElevenLabs Scribe Realtime STT, встроенный VPN YaJarvis, выбор языка, модульный кэшируемый промпт с get_context.",
   "author": "MaxTheBest66",
   "homepage": "https://github.com/MaxTheBest66/yajarvis-gemini-stream",
@@ -171,24 +171,24 @@
       "section": "Модульность промпта и кэш",
       "label": "Сжимать системный промпт и описания инструментов",
       "type": "bool",
-      "default": true,
-      "hint": "Убирает воду, дубликаты правил ядра и YouTube-простыню, сокращает описания tools с сохранением всех параметров."
+      "default": false,
+      "hint": "По умолчанию выключено (в YaJarvis 0.11.9+ сжатие контекста встроено в раздел «Ассистент → Память»). Включай, только если нужно дополнительное сжатие внутри плагина."
     },
     {
       "key": "prompt_cache_mode",
       "section": "Модульность промпта и кэш",
       "label": "Динамику в Function Calling (для кэша)",
       "type": "bool",
-      "default": true,
-      "hint": "Принудительно выносит дату/время, снимок Home Assistant и память из systemInstruction в мгновенный локальный инструмент get_context — системный промпт остаётся неизменным и кэшируется Gemini."
+      "default": false,
+      "hint": "По умолчанию выключено (в YaJarvis 0.11.9+ настраивается в «Ассистент → Память»). При включении выносит дату/время, снимок HA и память в локальный get_context."
     },
     {
       "key": "prompt_session_only_history",
       "section": "Модульность промпта и кэш",
       "label": "История только на время текущего диалога",
       "type": "bool",
-      "default": true,
-      "hint": "Вырезает из системного промпта прошлые реплики за предыдущие дни. Контекст живёт только пока открыт текущий диалог; прошлое доступно через recall_conversation."
+      "default": false,
+      "hint": "По умолчанию выключено (в YaJarvis 0.11.9+ настраивается в «Ассистент → Память»). При включении вырезает прошлые реплики за предыдущие дни из системного промпта."
     },
     {
       "key": "prompt_keep_music",

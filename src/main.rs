@@ -215,9 +215,9 @@ impl StreamConfig {
             wake_preroll_trim_ms: setting_u64(m, "wake_preroll_trim_ms", 2900, 2000, 3000),
             use_jarvis_vpn: setting_bool(m, "use_jarvis_vpn", true),
             proxy_url: setting_str_raw(m, "proxy_url"),
-            prompt_compact: setting_bool(m, "prompt_compact", true),
-            prompt_cache_mode: setting_bool(m, "prompt_cache_mode", true),
-            prompt_session_only_history: setting_bool(m, "prompt_session_only_history", true),
+            prompt_compact: setting_bool(m, "prompt_compact", false),
+            prompt_cache_mode: setting_bool(m, "prompt_cache_mode", false),
+            prompt_session_only_history: setting_bool(m, "prompt_session_only_history", false),
             prompt_keep_music: setting_bool(m, "prompt_keep_music", true),
             prompt_keep_ha_in_system: setting_bool(m, "prompt_keep_ha_in_system", false),
             prompt_keep_memory_in_system: setting_bool(m, "prompt_keep_memory_in_system", false),
@@ -2852,7 +2852,13 @@ mod tests {
 
     #[test]
     fn prompt_cache_mode_is_invariant_across_time_ha_and_history() {
-        let cfg = StreamConfig::from_map(&Map::new());
+        let mut cfg = StreamConfig::from_map(&Map::new());
+        assert!(!cfg.prompt_compact);
+        assert!(!cfg.prompt_cache_mode);
+        assert!(!cfg.prompt_session_only_history);
+        cfg.prompt_compact = true;
+        cfg.prompt_cache_mode = true;
+        cfg.prompt_session_only_history = true;
         let p1 = sample_yajarvis_prompt(
             "Сейчас 28.12.2026 20:57, понедельник.",
             "включено",
@@ -2899,6 +2905,9 @@ mod tests {
         assert!(!mods.memory_dossier.contains("20:00 Человек: тест"));
 
         let mut cfg = StreamConfig::from_map(&Map::new());
+        cfg.prompt_compact = true;
+        cfg.prompt_cache_mode = true;
+        cfg.prompt_session_only_history = true;
         cfg.prompt_keep_music = false;
         let (no_music, _, _) = build_session_prompt(&raw, &cfg);
         assert!(!no_music.contains("альбом/группа"));
